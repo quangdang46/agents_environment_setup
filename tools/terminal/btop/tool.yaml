@@ -24,11 +24,13 @@ install:
     package: btop
   linux:
     strategy: github-release
-    release_tag: v1.4.7
+    release_tag: v1.4.8
     repository: aristocratos/btop
     asset:
-      amd64: btop-x86_64-unknown-linux-musl.tar.gz
-      arm64: btop-aarch64-unknown-linux-musl.tar.gz
+      amd64: amd64: btop-x86_64-unknown-linux-musl.tar.gz
+
+      arm64: arm64: btop-aarch64-unknown-linux-musl.tar.gz
+
     sha256:
-      amd64: 5099054dd6a101bd12eb6ff3702a9a6a3f57aaa27923a0da478ae5b517faf335
-      arm64: 6270de0ef4c84cf0eea61cb148b3ad9ae91a11e9c3309867ffc6b3751024c252
+      amd64: af589cf82cc9ea9c29ce050b9239a13bef2d1492256d476156e1054a42ce89ad
+      arm64: 95328e26ab08f42033af26628e2d169206a5a420f35669ce17459ef85114c14c

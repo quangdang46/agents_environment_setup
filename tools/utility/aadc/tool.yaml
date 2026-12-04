@@ -28,21 +28,25 @@ verify:
 install:
   darwin:
     strategy: github-release
-    release_tag: v0.1.1
+    release_tag: v0.2.0
     repository: Dicklesworthstone/aadc
     asset:
-      amd64: aadc-darwin-amd64.tar.xz
-      arm64: aadc-darwin-arm64.tar.xz
+      amd64: amd64: aadc-darwin-amd64.tar.xz
+
+      arm64: arm64: aadc-darwin-arm64.tar.xz
+
     sha256:
-      amd64: 40e29ca631f7e65b90d9300c71a8d9520b88acae07bb5913ee44c39139b4569b
-      arm64: 70ac50d0dec48a17e9ab1aa4c296a13c53816149ce87b7e106e2de708652d3ef
+      amd64: 8b230e7b460ada2c6d76960636d6309f53b4801e8af619760576d6a6426fc825
+      arm64: ab07bd848f91aca9a8f57e9619a0bde01884ee1735d88d78fcc120803b317d9d
   linux:
     strategy: github-release
-    release_tag: v0.1.1
+    release_tag: v0.2.0
     repository: Dicklesworthstone/aadc
     asset:
-      amd64: aadc-linux-amd64.tar.xz
-      arm64: aadc-linux-arm64.tar.xz
+      amd64: amd64: aadc-linux-amd64.tar.xz
+
+      arm64: arm64: aadc-linux-arm64.tar.xz
+
     sha256:
-      amd64: 6d3f879deec1c8ff4af5da6d921726f51f758417991e709ce7e07261db420300
-      arm64: 3658b0566f7f321a0bbc79bf3eaf46e9dc72f203582d13a9f50f03db59e044f0
+      amd64: aae532dfba82fe013b39fe6cd7f6a7241a2efefd45a54ccb8572f54710c26d07
+      arm64: 33e10bb4ce964f3b07fceff3c53b324029f214390516dcb4a578a7ceba695f00

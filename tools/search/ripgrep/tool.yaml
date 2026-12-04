@@ -30,7 +30,7 @@ verify:
 install:
   darwin:
     strategy: github-release
-    release_tag: 15.2.0
+    release_tag: 16.0.0
     repository: BurntSushi/ripgrep
     # The release archive ships the binary as `rg`. Without this the installer
     # looks for a file called `ripgrep`, does not find it, and fails the install
@@ -40,21 +40,25 @@ install:
       amd64: rg
       arm64: rg
     asset:
-      amd64: ripgrep-15.2.0-x86_64-apple-darwin.tar.gz
-      arm64: ripgrep-15.2.0-aarch64-apple-darwin.tar.gz
+      amd64: amd64: ripgrep-16.0.0-x86_64-apple-darwin.tar.gz
+
+      arm64: arm64: ripgrep-16.0.0-aarch64-apple-darwin.tar.gz
+
     sha256:
-      amd64: af7825fcc69a2afc7a7aea55fc9af90e26421d8f20fe59df32e233c0b8a231c1
-      arm64: 3750b2e93f37e0c692657da574d7019a101c0084da05a790c83fd335bad973e4
+      amd64: aa9183b0e0bfac03c5818895ad18b75001c402d230063898abfe5a58cd413caa
+      arm64: 5a145656d5067144001bfce6648767fd3254599aa736f1ffdb7fb907760b8ca1
   linux:
     strategy: github-release
-    release_tag: 15.2.0
+    release_tag: 16.0.0
     repository: BurntSushi/ripgrep
     binary:
       amd64: rg
       arm64: rg
     asset:
-      amd64: ripgrep-15.2.0-x86_64-unknown-linux-musl.tar.gz
-      arm64: ripgrep-15.2.0-aarch64-unknown-linux-gnu.tar.gz
+      amd64: amd64: ripgrep-16.0.0-x86_64-unknown-linux-gnu.tar.gz
+
+      arm64: arm64: ripgrep-16.0.0-aarch64-unknown-linux-gnu.tar.gz
+
     sha256:
-      amd64: 33e15bcf1624b25cdd2a55813a47a2f95dbe126268203e76aa6a585d1e7b149c
-      arm64: a740b91c82eaf9914cfedd353572f2791cbe0162c84101ee0951058f4dcbc90d
+      amd64: 165451eaf35f977c0bd6cff1fb93e4fcce0ebd87e90a4b5e976507baf50f4a03
+      arm64: 0b0bddcfaf42be1f3c56bf929d70defd1a2d96f2577aecbd7029a3734ddb4740

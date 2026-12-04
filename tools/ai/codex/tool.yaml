@@ -32,7 +32,7 @@ verify:
 install:
   darwin:
     strategy: npm
-    npm_package: "@openai/codex@0.157.1"
+    npm_package: "@openai/codex@0.174.0"
   linux:
     strategy: npm
-    npm_package: "@openai/codex@0.157.1"
+    npm_package: "@openai/codex@0.174.0"

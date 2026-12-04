@@ -74,7 +74,7 @@ verify:
 install:
   darwin:
     strategy: npm
-    npm_package: "@anthropic-ai/claude-code@2.1.283"
+    npm_package: "@anthropic-ai/claude-code@2.1.336"
   linux:
     strategy: npm
-    npm_package: "@anthropic-ai/claude-code@2.1.283"
+    npm_package: "@anthropic-ai/claude-code@2.1.336"

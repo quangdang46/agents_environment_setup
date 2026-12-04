@@ -29,21 +29,25 @@ verify:
 install:
   darwin:
     strategy: github-release
-    release_tag: v2.101.0
+    release_tag: v2.106.1
     repository: cli/cli
     asset:
-      amd64: gh_2.101.0_macOS_amd64.zip
-      arm64: gh_2.101.0_macOS_arm64.zip
+      amd64: amd64: gh_2.106.1_macOS_amd64.zip
+
+      arm64: arm64: gh_2.106.1_macOS_arm64.zip
+
     sha256:
-      amd64: a6fd66c88e2f07d6e4e058173db341d07dd74d58cf8f19ae668293d2bb614ca3
-      arm64: e4303e39d8f07141c4bad4b99b01079f05029c59b27076e8fbc825c985ecdd8b
+      amd64: 58e9120d5a62718d5e9f467478e58177fe27a5764c421181742bcd10d961a5ba
+      arm64: 629e8b6ea3d0e915091e65ef6477515c839885eba7c188383dc8773702c746d1
   linux:
     strategy: github-release
-    release_tag: v2.101.0
+    release_tag: v2.106.1
     repository: cli/cli
     asset:
-      amd64: gh_2.101.0_linux_amd64.tar.gz
-      arm64: gh_2.101.0_linux_arm64.tar.gz
+      amd64: amd64: gh_2.106.1_linux_amd64.tar.gz
+
+      arm64: arm64: gh_2.106.1_linux_arm64.tar.gz
+
     sha256:
-      amd64: 9bca2d1c16825f109907a23307628a2f0698fbf99662b73a5cf0b020293072b8
-      arm64: b57e8063f18862647c9d22727c32e9da1b963f8bf9db648fe123a6975695640f
+      amd64: 1bbab1a7006c882dcfb729ea48dd592958b0a681b38da26692018f941955266d
+      arm64: b661012cb007e5bb27ddc95946c1a4280d266f93af0c99cae7623b7480b72024

@@ -22,21 +22,25 @@ verify:
 install:
   darwin:
     strategy: github-release
-    release_tag: v0.45.1
+    release_tag: v0.46.1
     repository: zellij-org/zellij
     asset:
-      amd64: zellij-no-web-x86_64-apple-darwin.tar.gz
-      arm64: zellij-aarch64-apple-darwin.tar.gz
+      amd64: amd64: zellij-no-web-x86_64-apple-darwin.tar.gz
+
+      arm64: arm64: zellij-aarch64-apple-darwin.tar.gz
+
     sha256:
-      amd64: 37a1b29f222722f9e7cca2bf506b6d9a816858b5ff80facdb03fd577a8cf08e3
-      arm64: c029ba4fe1927b79ad9f0cdd59155c4dff80777863c85857d4d09b88b56f9891
+      amd64: 8d84eed1413f04a5950310df365ec53c121c412a5a29745a4c81d8710b12418c
+      arm64: 97ace8e179b98576debd963870424cf208e1ef4fc9bd6180e3c73ff1d798087d
   linux:
     strategy: github-release
-    release_tag: v0.45.1
+    release_tag: v0.46.1
     repository: zellij-org/zellij
     asset:
-      amd64: zellij-no-web-x86_64-unknown-linux-musl.tar.gz
-      arm64: zellij-aarch64-unknown-linux-musl.tar.gz
+      amd64: amd64: zellij-no-web-x86_64-unknown-linux-gnu.tar.gz
+
+      arm64: arm64: zellij-aarch64-unknown-linux-gnu.tar.gz
+
     sha256:
-      amd64: d7bda1e18c30a688833ae7627f1d6a253bbba5349a4bc48e4f0ec008aaf75ed1
-      arm64: 05f0802afadd53f8db9514e7cae53c9ae8432fed1b35b8294aa816ee3044a16b
+      amd64: bff10cefe29799113a9ca5fbd55ccbf5b428224f8e6208a55ad8418a9dfdd229
+      arm64: f2ff1bc9dddda79d7c019dfb17f95b3c8a180b1fb2011ee339c6882711ae9bbd

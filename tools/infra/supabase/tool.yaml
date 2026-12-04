@@ -25,7 +25,7 @@ verify:
 install:
   darwin:
     strategy: npm
-    npm_package: supabase@2.118.0
+    npm_package: supabase@3.5.0
   linux:
     strategy: npm
-    npm_package: supabase@2.118.0
+    npm_package: supabase@3.5.0
