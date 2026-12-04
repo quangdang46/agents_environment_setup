@@ -35,7 +35,10 @@ jobs:
 
       - name: Look for upstream updates
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # AES_GH_TOKEN is an optional PAT secret for higher GitHub API rate
+          # limits; falls back to the built-in GITHUB_TOKEN. Secret names may
+          # not start with GITHUB_, which is why it is named AES_GH_TOKEN.
+          GITHUB_TOKEN: ${{ secrets.AES_GH_TOKEN || secrets.GITHUB_TOKEN }}
         run: python3 scripts/catalog_updater.py --apply
 
       - name: Nothing to do
@@ -52,7 +55,7 @@ jobs:
       - name: Open or update the PR
         if: steps.diff.outputs.changed == 'true'
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.AES_GH_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
           set -eu
           branch="bot/catalog-updates"
