@@ -54,7 +54,7 @@ verify:
 install:
   darwin:
     strategy: npm
-    npm_package: "@earendil-works/pi-coding-agent@1.2.0"
+    npm_package: "@earendil-works/pi-coding-agent@1.8.0"
   linux:
     strategy: npm
-    npm_package: "@earendil-works/pi-coding-agent@1.2.0"
+    npm_package: "@earendil-works/pi-coding-agent@1.8.0"

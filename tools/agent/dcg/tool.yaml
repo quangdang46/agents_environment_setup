@@ -40,22 +40,26 @@ verify:
 install:
   darwin:
     strategy: github-release
-    release_tag: v0.14.4
+    release_tag: v0.17.2
     repository: Dicklesworthstone/destructive_command_guard
     asset:
-      amd64: dcg-x86_64-apple-darwin.tar.xz
-      arm64: dcg-aarch64-apple-darwin.tar.xz
+      amd64: amd64: dcg-x86_64-apple-darwin.tar.xz
+
+      arm64: arm64: dcg-aarch64-apple-darwin.tar.xz
+
     sha256:
-      amd64: d9b4e2e565f1e1853039b7c956fa4ce7576c7bb641382fe41ec44a0deabb5f07
-      arm64: b704fe0190bfeec51bc264a573fa3d620590286b2b2b63b2ca2293aa24aad013
+      amd64: 8ba28fe673041daab8fbad0dfc12d0fc6269b624da97973ea51d24b76576753e
+      arm64: 4c3354600beea99096227b0ff75add73a3a33a7fc0a3de4aa04853502e3e9093
   linux:
     strategy: github-release
-    release_tag: v0.14.4
+    release_tag: v0.17.2
     repository: Dicklesworthstone/destructive_command_guard
     asset:
       # musl for x86_64, gnu for aarch64 — the names differ per arch.
-      amd64: dcg-x86_64-unknown-linux-musl.tar.xz
-      arm64: dcg-aarch64-unknown-linux-gnu.tar.xz
+      amd64: amd64: dcg-x86_64-unknown-linux-musl.tar.xz
+
+      arm64: arm64: dcg-aarch64-unknown-linux-gnu.tar.xz
+
     sha256:
-      amd64: 09daf765e21457a756e69cc9f8bce41635836c6b958f5b27c7a6a6a376cbde21
-      arm64: 0cb6a4e851bb1626807e1c5fbfd6d565275383a7624228678f858570bf416e6f
+      amd64: c393d4d56b8c481dea38456e4f8829b4bb563c6f6fb541457374ac4be9928db4
+      arm64: 1cd59892eb7c9541026979b18d1d64cd4c62f9c923b3eb7cd106f7505fe27620

@@ -27,27 +27,31 @@ verify:
 install:
   darwin:
     strategy: github-release
-    release_tag: v4.53.6
+    release_tag: v4.54.3
     repository: mikefarah/yq
     binary:
       amd64: yq_darwin_amd64
       arm64: yq_darwin_arm64
     asset:
-      amd64: yq_darwin_amd64.tar.gz
-      arm64: yq_darwin_arm64.tar.gz
+      amd64: amd64: yq_darwin_amd64.tar.gz
+
+      arm64: arm64: yq_darwin_arm64.tar.gz
+
     sha256:
-      amd64: cf8304676c6572960a3720a189fd42e7038bf989dc181f0c05019a2883caf540
-      arm64: 4e2b18f4242c720965af7919dc0573819474cecf03a71b6cd7656025f2e5162c
+      amd64: 5874384a8a7ed8731c76da33fa571d1dc30c95a63e9689266bf8aeb4f0e94b01
+      arm64: 153069933ca07d6a3a2212641a4393f198aea0c7bfc7418a4a9d11445792cd6d
   linux:
     strategy: github-release
-    release_tag: v4.53.6
+    release_tag: v4.54.3
     repository: mikefarah/yq
     binary:
       amd64: yq_linux_amd64
       arm64: yq_linux_arm64
     asset:
-      amd64: yq_linux_amd64.tar.gz
-      arm64: yq_linux_arm64.tar.gz
+      amd64: amd64: yq_linux_amd64.tar.gz
+
+      arm64: arm64: yq_linux_arm64.tar.gz
+
     sha256:
-      amd64: 38b907b21b1b04327fb9481c595331d925a67c6ee1aabd0ef419d0b7d12dfb3d
-      arm64: d5e7531273d45c5d4b7abb4a1597c47a0fecb5d6b081dfa755064b38ffcc34f4
+      amd64: 09a25baa0e136b8633949e03117fc82cb9e50d10910f988ef17a1305539ebce4
+      arm64: 980de87c439acb5172707560dd137e9fe4a1628af5aaf6f33b293f04c71d4e9d

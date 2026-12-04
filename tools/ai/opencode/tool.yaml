@@ -27,7 +27,7 @@ verify:
 install:
   darwin:
     strategy: npm
-    npm_package: opencode-ai@1.18.32
+    npm_package: opencode-ai@1.19.6
   linux:
     strategy: npm
-    npm_package: opencode-ai@1.18.32
+    npm_package: opencode-ai@1.19.6

@@ -21,21 +21,25 @@ verify:
 install:
   darwin:
     strategy: github-release
-    release_tag: v1.2.6
+    release_tag: v1.2.8
     repository: bootandy/dust
     asset:
-      amd64: dust-v1.2.6-x86_64-apple-darwin.tar.gz
-      arm64: dust-v1.2.6-aarch64-apple-darwin.tar.gz
+      amd64: amd64: dust-v1.2.8-x86_64-apple-darwin.tar.gz
+
+      arm64: arm64: dust-v1.2.8-aarch64-apple-darwin.tar.gz
+
     sha256:
-      amd64: 7603c92462bd56305847732eb25d70ab06386d7bcfbce7532b7cf3937fd9684f
-      arm64: 5c37ee0d353165c73aedd6b21b9133182221efe08f9a5e76c082d9d6d5a0935d
+      amd64: e875ace7b7b5aa06467375c5d297110005c48a9f16c8a38c43981f14d325372f
+      arm64: 829b1223d968ec84b7e0f2374971f77a9b7443d99a7dfbbaa68bc374a0fe8a93
   linux:
     strategy: github-release
-    release_tag: v1.2.6
+    release_tag: v1.2.8
     repository: bootandy/dust
     asset:
-      amd64: dust-v1.2.6-x86_64-unknown-linux-gnu.tar.gz
-      arm64: dust-v1.2.6-aarch64-unknown-linux-gnu.tar.gz
+      amd64: amd64: dust-v1.2.8-x86_64-unknown-linux-gnu.tar.gz
+
+      arm64: arm64: dust-v1.2.8-aarch64-unknown-linux-gnu.tar.gz
+
     sha256:
-      amd64: 14f788707aad217667f6812cf1a9639bf5c861a2ee815d486cffc36051f5e759
-      arm64: ec6a63bc275a33000443d444fd5424e56745aa995bc88e1080cd951e5e9e5cbf
+      amd64: e727d3c1d7891038a14443657c09586fa33ad77757816709129b0b06cd165c02
+      arm64: 261b5232d35313ae02e2a7488be4413fddae8e520a1f6866895a759008130b73

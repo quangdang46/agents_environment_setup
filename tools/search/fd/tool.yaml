@@ -18,21 +18,25 @@ verify:
 install:
   darwin:
     strategy: github-release
-    release_tag: v10.5.0
+    release_tag: v10.5.2
     repository: sharkdp/fd
     asset:
-      amd64: fd-v10.5.0-x86_64-apple-darwin.tar.gz
-      arm64: fd-v10.5.0-aarch64-apple-darwin.tar.gz
+      amd64: amd64: fd-v10.5.2-x86_64-apple-darwin.tar.gz
+
+      arm64: arm64: fd-v10.5.2-aarch64-apple-darwin.tar.gz
+
     sha256:
-      amd64: 7e31028c62c6955877735d0406807aa484c2a5e6f86235a59e26c29c301da590
-      arm64: b67e1836c468e42e411984b56e52fa7abec08c2bd22c867398e7cc134aac5e12
+      amd64: 0f02e6000a8c896cd254cf4dccc7da1e604e77a32c6783609eed5e4cb07785e3
+      arm64: 81bf98a16d3d7230e4a9123fcede243d71ea31a577113476ed43f1cdf4773162
   linux:
     strategy: github-release
-    release_tag: v10.5.0
+    release_tag: v10.5.2
     repository: sharkdp/fd
     asset:
-      amd64: fd-v10.5.0-x86_64-unknown-linux-gnu.tar.gz
-      arm64: fd-v10.5.0-aarch64-unknown-linux-gnu.tar.gz
+      amd64: amd64: fd-v10.5.2-x86_64-unknown-linux-gnu.tar.gz
+
+      arm64: arm64: fd-v10.5.2-aarch64-unknown-linux-gnu.tar.gz
+
     sha256:
-      amd64: a1259cd129636efbc3fef123525c1b49e88fe5088c012630983c310e52fdfa95
-      arm64: c0ee43802e3313a317c5af2f4eabd6ba13eeedd595af9775f05e18a13ac4f52c
+      amd64: 985e24041e9ef6e9a38e9e088743405dde23d7220aa96740f091862167d9ff28
+      arm64: 4b144f38bd7352cd4c95020b58e8e575476e60edcdf1dc5e0733e3d01efba6dd
