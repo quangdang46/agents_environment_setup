@@ -69,7 +69,11 @@ jobs:
           scripts/catalog_updater.py. Review each bump: a new release can
           rename assets, move checksum sources, or invalidate a tested:
           flag."
-          git push --force-with-lease origin "$branch"
+          # Plain --force, deliberately: this branch is owned by this
+          # workflow alone, and checkout fetches a single ref, so the lease
+          # base is stale whenever the branch already exists remotely
+          # ("stale info" rejection on the 2026-12-05 dispatch).
+          git push --force origin "$branch"
 
           if gh pr list --head "$branch" --state open --json number -q '.[0].number' | grep -q .; then
             echo "PR already open for $branch; push updated it."
