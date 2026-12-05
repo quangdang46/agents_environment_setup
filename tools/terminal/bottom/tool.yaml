@@ -34,10 +34,8 @@ install:
       amd64: btm
       arm64: btm
     asset:
-      amd64: amd64: bottom_x86_64-apple-darwin.tar.gz
-
-      arm64: arm64: bottom_aarch64-apple-darwin.tar.gz
-
+      amd64: bottom_x86_64-apple-darwin.tar.gz
+      arm64: bottom_aarch64-apple-darwin.tar.gz
     sha256:
       amd64: 6a7f5e32fc2c272256ad5c77aa8aaede02e1e86cf3ba4715acb894d3d6d5b361
       arm64: 6d83c9eba811dd139392fa5b04baa75225c6aa120dad36a070e636660db023fd
@@ -49,10 +47,8 @@ install:
       amd64: btm
       arm64: btm
     asset:
-      amd64: amd64: bottom_x86_64-unknown-linux-gnu-2-17.tar.gz
-
-      arm64: arm64: bottom_aarch64-unknown-linux-gnu.tar.gz
-
+      amd64: bottom_x86_64-unknown-linux-gnu-2-17.tar.gz
+      arm64: bottom_aarch64-unknown-linux-gnu.tar.gz
     sha256:
       amd64: 8f13d0edf167d1772cd1252c1f5d87c8c7203e48f29af60a84d21c9d7243a796
       arm64: 93221c07d549750e5cfac2a76f70e5d792c744958ecc466bbeb9d3bef34288b6

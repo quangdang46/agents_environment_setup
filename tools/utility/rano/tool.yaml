@@ -28,10 +28,8 @@ install:
     release_tag: v0.2.2
     repository: Dicklesworthstone/rano
     asset:
-      amd64: amd64: rano-x86_64-apple-darwin.tar.xz
-
-      arm64: arm64: rano-aarch64-apple-darwin.tar.xz
-
+      amd64: rano-x86_64-apple-darwin.tar.xz
+      arm64: rano-aarch64-apple-darwin.tar.xz
     sha256:
       amd64: 59b2df66f20a79c9eceaaee84d1483d9c7712bff77214150835f7c2fe28ba033
       arm64: 2ade3bc3dbdf6d26a78cf96cb167d793d9997534d54ce5781d0cd6d814d094ba
@@ -40,10 +38,8 @@ install:
     release_tag: v0.2.2
     repository: Dicklesworthstone/rano
     asset:
-      amd64: amd64: rano-x86_64-unknown-linux-gnu.tar.xz
-
-      arm64: arm64: rano-aarch64-unknown-linux-gnu.tar.xz
-
+      amd64: rano-x86_64-unknown-linux-gnu.tar.xz
+      arm64: rano-aarch64-unknown-linux-gnu.tar.xz
     sha256:
       amd64: 4afa5d87d27366e410732f84999b4a7c15170053d121f458350147febdfe2a93
       arm64: 9cfa77755fdd0dafb47873a7a2fe57d41fc32e895708c86910467343ee00af22

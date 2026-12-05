@@ -37,8 +37,7 @@ install:
       arm64: br
     asset:
       amd64: br-macos-x64.tar.gz
-      arm64: arm64: br-macos-arm64.tar.gz
-
+      arm64: br-macos-arm64.tar.gz
     sha256:
       amd64: 02bfff637bfe49ade735f4b007ad1741e76fad5b47f57083218fbb08489b09e9
       arm64: 0dab6c0ad5c51efca45f9b5b0e2d82af1dac0a292de7ece2fad932943dffa5df
@@ -51,8 +50,7 @@ install:
       arm64: br
     asset:
       amd64: br-linux-x64.tar.gz
-      arm64: arm64: br-linux-arm64.tar.gz
-
+      arm64: br-linux-arm64.tar.gz
     sha256:
       amd64: 952b82f260aa6f6010c06903054ac52b40dc081a92af1007baf332afe183c5dd
       arm64: 9c8d04340e047fa17a91fbaacedd2f87f0e89f8a8715d5ea9f0ad58aa9822617

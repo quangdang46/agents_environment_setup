@@ -20,10 +20,8 @@ install:
     release_tag: v2.0.0
     repository: sharkdp/hyperfine
     asset:
-      amd64: amd64: hyperfine-v2.0.0-x86_64-apple-darwin.tar.gz
-
-      arm64: arm64: hyperfine-v2.0.0-aarch64-apple-darwin.tar.gz
-
+      amd64: hyperfine-v2.0.0-x86_64-apple-darwin.tar.gz
+      arm64: hyperfine-v2.0.0-aarch64-apple-darwin.tar.gz
     sha256:
       amd64: 8afe204926afefa406ad320cef0672b739e5f676c623fbd6d43d779bacd684e3
       arm64: 590b839cfea386b384ce0b42d16daf2910277cf30950656194bb3a5f20dea81e
@@ -32,10 +30,8 @@ install:
     release_tag: v2.0.0
     repository: sharkdp/hyperfine
     asset:
-      amd64: amd64: hyperfine-v2.0.0-x86_64-unknown-linux-gnu.tar.gz
-
-      arm64: arm64: hyperfine-v2.0.0-aarch64-unknown-linux-gnu.tar.gz
-
+      amd64: hyperfine-v2.0.0-x86_64-unknown-linux-gnu.tar.gz
+      arm64: hyperfine-v2.0.0-aarch64-unknown-linux-gnu.tar.gz
     sha256:
       amd64: ae2beda2ac99c098427e4f755244552daf20e514422889cca6d44421e2d93c87
       arm64: f8244d1e17f8da23ee6b3ae2cdc04a6a185a450f6b74e09bff12e498038fcbc9

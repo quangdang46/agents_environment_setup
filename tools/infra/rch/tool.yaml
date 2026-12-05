@@ -51,8 +51,7 @@ install:
     release_tag: v2.1.37
     repository: Dicklesworthstone/remote_compilation_helper
     asset:
-      arm64: arm64: rch-v2.1.37-aarch64-apple-darwin.tar.gz
-
+      arm64: rch-v2.1.37-aarch64-apple-darwin.tar.gz
     sha256:
       arm64: 753f22d9093470697dde0ea17649990794d8a497b5abf615e632c3e5d631169d
   linux:
@@ -60,7 +59,6 @@ install:
     release_tag: v2.1.37
     repository: Dicklesworthstone/remote_compilation_helper
     asset:
-      amd64: amd64: rch-v2.1.37-x86_64-unknown-linux-gnu.tar.gz
-
+      amd64: rch-v2.1.37-x86_64-unknown-linux-gnu.tar.gz
     sha256:
       amd64: b5456fc28e6a738961c9631fb8dc3435270044914e7376fe828a9b398107c745

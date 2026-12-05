@@ -21,8 +21,7 @@ install:
     repository: jesseduffield/lazygit
     asset:
       amd64: lazygit_0.65.1_darwin_x86_64.tar.gz
-      arm64: arm64: lazygit_0.67.0_darwin_arm64.tar.gz
-
+      arm64: lazygit_0.67.0_darwin_arm64.tar.gz
     sha256:
       amd64: fde13daf583511aa24c42ca154911643231a5af784c7cdd8117264b2fc035b33
       arm64: aa022063125f758ba32acde9f983d86cf61ed29251bc591e15c663ff9db97f08
@@ -32,8 +31,7 @@ install:
     repository: jesseduffield/lazygit
     asset:
       amd64: lazygit_0.65.1_linux_x86_64.tar.gz
-      arm64: arm64: lazygit_0.67.0_linux_arm64.tar.gz
-
+      arm64: lazygit_0.67.0_linux_arm64.tar.gz
     sha256:
       amd64: 02beacbcda0fa342e50ae3480ba8147307353af3fb28e1d5f790e02329c201a6
       arm64: 9d526b51c288110f5bf5d799075ba877705d350ca19537d2b8d8a7c8e5c2b1db

@@ -28,10 +28,8 @@ install:
       amd64: tofu
       arm64: tofu
     asset:
-      amd64: amd64: tofu_1.13.11_darwin_amd64.tar.gz
-
-      arm64: arm64: tofu_1.13.11_darwin_arm64.tar.gz
-
+      amd64: tofu_1.13.11_darwin_amd64.tar.gz
+      arm64: tofu_1.13.11_darwin_arm64.tar.gz
     sha256:
       amd64: d0710fc9792e7a5ff5b4d5e04a60c509c0bcb36cb85dbcb7c762e63a8c64597b
       arm64: c8ee182ccaef2385133724d5267143aa209908f959abfa90be327348f21d9c4e
@@ -43,10 +41,8 @@ install:
       amd64: tofu
       arm64: tofu
     asset:
-      amd64: amd64: tofu_1.13.11_linux_amd64.tar.gz
-
-      arm64: arm64: tofu_1.13.11_linux_arm64.tar.gz
-
+      amd64: tofu_1.13.11_linux_amd64.tar.gz
+      arm64: tofu_1.13.11_linux_arm64.tar.gz
     sha256:
       amd64: a1a6709a90d0e83a8ad8108df9a1aeec7e9d33127670e5a4ccbe244125a79e44
       arm64: f161e2190a1b1c743748bc73acb2a0d9f139e01334d10fbf5213ced0cf7484aa

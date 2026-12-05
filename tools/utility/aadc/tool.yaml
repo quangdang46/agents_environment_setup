@@ -31,10 +31,8 @@ install:
     release_tag: v0.2.0
     repository: Dicklesworthstone/aadc
     asset:
-      amd64: amd64: aadc-darwin-amd64.tar.xz
-
-      arm64: arm64: aadc-darwin-arm64.tar.xz
-
+      amd64: aadc-darwin-amd64.tar.xz
+      arm64: aadc-darwin-arm64.tar.xz
     sha256:
       amd64: 8b230e7b460ada2c6d76960636d6309f53b4801e8af619760576d6a6426fc825
       arm64: ab07bd848f91aca9a8f57e9619a0bde01884ee1735d88d78fcc120803b317d9d
@@ -43,10 +41,8 @@ install:
     release_tag: v0.2.0
     repository: Dicklesworthstone/aadc
     asset:
-      amd64: amd64: aadc-linux-amd64.tar.xz
-
-      arm64: arm64: aadc-linux-arm64.tar.xz
-
+      amd64: aadc-linux-amd64.tar.xz
+      arm64: aadc-linux-arm64.tar.xz
     sha256:
       amd64: aae532dfba82fe013b39fe6cd7f6a7241a2efefd45a54ccb8572f54710c26d07
       arm64: 33e10bb4ce964f3b07fceff3c53b324029f214390516dcb4a578a7ceba695f00

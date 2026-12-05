@@ -24,10 +24,8 @@ install:
     release_tag: v1.2.8
     repository: bootandy/dust
     asset:
-      amd64: amd64: dust-v1.2.8-x86_64-apple-darwin.tar.gz
-
-      arm64: arm64: dust-v1.2.8-aarch64-apple-darwin.tar.gz
-
+      amd64: dust-v1.2.8-x86_64-apple-darwin.tar.gz
+      arm64: dust-v1.2.8-aarch64-apple-darwin.tar.gz
     sha256:
       amd64: e875ace7b7b5aa06467375c5d297110005c48a9f16c8a38c43981f14d325372f
       arm64: 829b1223d968ec84b7e0f2374971f77a9b7443d99a7dfbbaa68bc374a0fe8a93
@@ -36,10 +34,8 @@ install:
     release_tag: v1.2.8
     repository: bootandy/dust
     asset:
-      amd64: amd64: dust-v1.2.8-x86_64-unknown-linux-gnu.tar.gz
-
-      arm64: arm64: dust-v1.2.8-aarch64-unknown-linux-gnu.tar.gz
-
+      amd64: dust-v1.2.8-x86_64-unknown-linux-gnu.tar.gz
+      arm64: dust-v1.2.8-aarch64-unknown-linux-gnu.tar.gz
     sha256:
       amd64: e727d3c1d7891038a14443657c09586fa33ad77757816709129b0b06cd165c02
       arm64: 261b5232d35313ae02e2a7488be4413fddae8e520a1f6866895a759008130b73

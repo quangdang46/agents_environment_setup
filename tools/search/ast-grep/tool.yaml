@@ -20,10 +20,8 @@ install:
     release_tag: 0.51.3
     repository: ast-grep/ast-grep
     asset:
-      amd64: amd64: app-x86_64-apple-darwin.zip
-
-      arm64: arm64: app-aarch64-apple-darwin.zip
-
+      amd64: app-x86_64-apple-darwin.zip
+      arm64: app-aarch64-apple-darwin.zip
     sha256:
       amd64: af04ed50179e51316a0139b8bb39502a3841d6c8e9fd9a4bac40987a8c7c3acd
       arm64: 7954eab1e2803d1485f263377be7f359db6d3915312b5d773cd575eb009330b1
@@ -32,10 +30,8 @@ install:
     release_tag: 0.51.3
     repository: ast-grep/ast-grep
     asset:
-      amd64: amd64: app-x86_64-unknown-linux-gnu.zip
-
-      arm64: arm64: app-aarch64-unknown-linux-gnu.zip
-
+      amd64: app-x86_64-unknown-linux-gnu.zip
+      arm64: app-aarch64-unknown-linux-gnu.zip
     sha256:
       amd64: 22803eb0c5bf83164fb7fd76d4721d355ecf0c8466ef47342c1ec7d80897ca47
       arm64: 5b44fd68e78744934b359b07badce347d4197ed50b341d50f1f99d056ecedb08

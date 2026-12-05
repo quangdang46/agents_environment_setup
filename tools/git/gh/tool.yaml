@@ -32,10 +32,8 @@ install:
     release_tag: v2.106.1
     repository: cli/cli
     asset:
-      amd64: amd64: gh_2.106.1_macOS_amd64.zip
-
-      arm64: arm64: gh_2.106.1_macOS_arm64.zip
-
+      amd64: gh_2.106.1_macOS_amd64.zip
+      arm64: gh_2.106.1_macOS_arm64.zip
     sha256:
       amd64: 58e9120d5a62718d5e9f467478e58177fe27a5764c421181742bcd10d961a5ba
       arm64: 629e8b6ea3d0e915091e65ef6477515c839885eba7c188383dc8773702c746d1
@@ -44,10 +42,8 @@ install:
     release_tag: v2.106.1
     repository: cli/cli
     asset:
-      amd64: amd64: gh_2.106.1_linux_amd64.tar.gz
-
-      arm64: arm64: gh_2.106.1_linux_arm64.tar.gz
-
+      amd64: gh_2.106.1_linux_amd64.tar.gz
+      arm64: gh_2.106.1_linux_arm64.tar.gz
     sha256:
       amd64: 1bbab1a7006c882dcfb729ea48dd592958b0a681b38da26692018f941955266d
       arm64: b661012cb007e5bb27ddc95946c1a4280d266f93af0c99cae7623b7480b72024

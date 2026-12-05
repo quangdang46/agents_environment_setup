@@ -20,10 +20,8 @@ install:
     release_tag: v18.26.0
     repository: atuinsh/atuin
     asset:
-      amd64: amd64: atuin-server-x86_64-apple-darwin.tar.gz
-
-      arm64: arm64: atuin-aarch64-apple-darwin.tar.gz
-
+      amd64: atuin-server-x86_64-apple-darwin.tar.gz
+      arm64: atuin-aarch64-apple-darwin.tar.gz
     sha256:
       amd64: 6f23248454601e8d011bc6fd472f261316052b021c0d7a28233268bf8021ad61
       arm64: d339516ed61ea550b0bfd3c5376f54d1b33a76aadaa3afb8485720b9abdd1c97
@@ -32,10 +30,8 @@ install:
     release_tag: v18.26.0
     repository: atuinsh/atuin
     asset:
-      amd64: amd64: atuin-server-x86_64-unknown-linux-gnu.tar.gz
-
-      arm64: arm64: atuin-aarch64-unknown-linux-gnu.tar.gz
-
+      amd64: atuin-server-x86_64-unknown-linux-gnu.tar.gz
+      arm64: atuin-aarch64-unknown-linux-gnu.tar.gz
     sha256:
       amd64: 8a1748d68f221f112e3a04fd8464e9af3233580ef677e9f630205cba6eac734c
       arm64: f357ccfa8990c7049f937c9f4fdf0b644720980c25145aeea07354c3102e2461

@@ -27,10 +27,8 @@ install:
     release_tag: 0.23.0
     repository: dandavison/delta
     asset:
-      amd64: amd64: delta-0.23.0-x86_64-unknown-linux-gnu.tar.gz
-
-      arm64: arm64: delta-0.23.0-aarch64-unknown-linux-gnu.tar.gz
-
+      amd64: delta-0.23.0-x86_64-unknown-linux-gnu.tar.gz
+      arm64: delta-0.23.0-aarch64-unknown-linux-gnu.tar.gz
     sha256:
       amd64: eca9c305f0164bc51413f68aa0722c5bf9d879881fe006a65464ff4325519f26
       arm64: 372f3247b8a53201f254a914afebf168e56428d2bb4a2066c6cdf917c6a2ba21

@@ -40,10 +40,8 @@ install:
       amd64: rg
       arm64: rg
     asset:
-      amd64: amd64: ripgrep-16.0.0-x86_64-apple-darwin.tar.gz
-
-      arm64: arm64: ripgrep-16.0.0-aarch64-apple-darwin.tar.gz
-
+      amd64: ripgrep-16.0.0-x86_64-apple-darwin.tar.gz
+      arm64: ripgrep-16.0.0-aarch64-apple-darwin.tar.gz
     sha256:
       amd64: aa9183b0e0bfac03c5818895ad18b75001c402d230063898abfe5a58cd413caa
       arm64: 5a145656d5067144001bfce6648767fd3254599aa736f1ffdb7fb907760b8ca1
@@ -55,10 +53,8 @@ install:
       amd64: rg
       arm64: rg
     asset:
-      amd64: amd64: ripgrep-16.0.0-x86_64-unknown-linux-gnu.tar.gz
-
-      arm64: arm64: ripgrep-16.0.0-aarch64-unknown-linux-gnu.tar.gz
-
+      amd64: ripgrep-16.0.0-x86_64-unknown-linux-gnu.tar.gz
+      arm64: ripgrep-16.0.0-aarch64-unknown-linux-gnu.tar.gz
     sha256:
       amd64: 165451eaf35f977c0bd6cff1fb93e4fcce0ebd87e90a4b5e976507baf50f4a03
       arm64: 0b0bddcfaf42be1f3c56bf929d70defd1a2d96f2577aecbd7029a3734ddb4740

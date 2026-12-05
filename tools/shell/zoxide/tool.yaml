@@ -20,10 +20,8 @@ install:
     release_tag: v0.11.0
     repository: ajeetdsouza/zoxide
     asset:
-      amd64: amd64: zoxide-0.11.0-x86_64-apple-darwin.tar.gz
-
-      arm64: arm64: zoxide-0.11.0-aarch64-apple-darwin.tar.gz
-
+      amd64: zoxide-0.11.0-x86_64-apple-darwin.tar.gz
+      arm64: zoxide-0.11.0-aarch64-apple-darwin.tar.gz
     sha256:
       amd64: e14c3f17aa93ff5b4478c96ed46fe364b3723a342c8cb2d9255c94b02f75ed76
       arm64: 9839424d03dd917b1042f5a2382d23f8681d190542a3983c81a653265db3b1a8
@@ -32,10 +30,8 @@ install:
     release_tag: v0.11.0
     repository: ajeetdsouza/zoxide
     asset:
-      amd64: amd64: zoxide-0.11.0-x86_64-unknown-linux-musl.tar.gz
-
-      arm64: arm64: zoxide-0.11.0-aarch64-unknown-linux-musl.tar.gz
-
+      amd64: zoxide-0.11.0-x86_64-unknown-linux-musl.tar.gz
+      arm64: zoxide-0.11.0-aarch64-unknown-linux-musl.tar.gz
     sha256:
       amd64: 566b8401ac2bf1bb8e3c7f823fc7061624b86ad330862ba99bcebd478dce19b0
       arm64: e45793bd38b9ef8aedfda080180a8e34a34ff09a66b0c01f4c610d7ef0ee1bf5

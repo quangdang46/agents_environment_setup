@@ -20,10 +20,8 @@ install:
     release_tag: 0.13.12
     repository: astral-sh/uv
     asset:
-      amd64: amd64: uv-x86_64-apple-darwin.tar.gz
-
-      arm64: arm64: uv-aarch64-apple-darwin.tar.gz
-
+      amd64: uv-x86_64-apple-darwin.tar.gz
+      arm64: uv-aarch64-apple-darwin.tar.gz
     sha256:
       amd64: ed4e96c5b2c69dc1d3f0866ad5e3b659eeb6bd3e0f2dcf60b7c7d8fa39e77e72
       arm64: d905e1a64548255c3ed1235fc933e5f7d0d5b7351d2b458c715d47577fe1412c
@@ -32,10 +30,8 @@ install:
     release_tag: 0.13.12
     repository: astral-sh/uv
     asset:
-      amd64: amd64: uv-x86_64-unknown-linux-gnu.tar.gz
-
-      arm64: arm64: uv-aarch64-unknown-linux-gnu.tar.gz
-
+      amd64: uv-x86_64-unknown-linux-gnu.tar.gz
+      arm64: uv-aarch64-unknown-linux-gnu.tar.gz
     sha256:
       amd64: 0bc2e0afabc7791518b20545e54bc5dec8c401b4063ce4b5060133a73210f8ee
       arm64: 33566e9a9736a658745e843cae59e9d749c46b370ec1a96394a1bbae4cfc64bc

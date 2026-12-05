@@ -421,9 +421,9 @@ def check_file(path, apply_changes, report):
         for arch, (asset, digest) in arches.get(platform, {}).items():
             if arch in assets:
                 i = assets[arch]
-                m = re.match(r"^(\s+%s:\s*)(\S+)(\s*)$" % arch, lines[i])
+                m = re.match(r"^(\s+%s:\s*)(\S+?)([ \t]*)$" % arch, lines[i].rstrip("\n"))
                 if m:
-                    lines[i] = "%s%s: %s%s\n" % (m.group(1), arch, asset, m.group(3) or "")
+                    lines[i] = "%s%s%s\n" % (m.group(1), asset, m.group(3) or "")
                     changed = True
             if arch in shas:
                 i = shas[arch]
@@ -431,6 +431,18 @@ def check_file(path, apply_changes, report):
                 changed = True
 
     if apply_changes and changed:
+        # Never write a manifest the catalog cannot parse. The 2026-12-04
+        # bump duplicated every arch key (`amd64: amd64: <asset>`) and broke
+        # CI on main; a rewrite that does not round-trip is refused here
+        # instead of reaching a PR.
+        text = "".join(lines)
+        try:
+            import yaml  # noqa: PLC0415
+            yaml.safe_load(text)
+        except ImportError:
+            pass  # PyYAML is a CI dependency; locally, absence must not block
+        except Exception as e:
+            raise ValueError(f"rewrite of {path} produced invalid YAML: {e}") from e
         with open(path, "w") as fh:
             fh.writelines(lines)
     return changed

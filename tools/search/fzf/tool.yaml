@@ -30,10 +30,8 @@ install:
     release_tag: v0.75.0
     repository: junegunn/fzf
     asset:
-      amd64: amd64: fzf-0.75.0-darwin_amd64.tar.gz
-
-      arm64: arm64: fzf-0.75.0-darwin_arm64.tar.gz
-
+      amd64: fzf-0.75.0-darwin_amd64.tar.gz
+      arm64: fzf-0.75.0-darwin_arm64.tar.gz
     sha256:
       amd64: 8fa67fa874468b8e73ecad2df82cc110026f45d10605128aaac6b191262d2844
       arm64: 1e76698eb481436e42119bea6aa6e2bd9552ff090789d769c286e3c3a4e0ded6
@@ -42,10 +40,8 @@ install:
     release_tag: v0.75.0
     repository: junegunn/fzf
     asset:
-      amd64: amd64: fzf-0.75.0-linux_amd64.tar.gz
-
-      arm64: arm64: fzf-0.75.0-linux_arm64.tar.gz
-
+      amd64: fzf-0.75.0-linux_amd64.tar.gz
+      arm64: fzf-0.75.0-linux_arm64.tar.gz
     sha256:
       amd64: 0d6640f83582d991cf429754baad64b07e3a4e439a6019670f4b91da1314141c
       arm64: bd0717badb6a5620387e014bb94209aac4d9eab6ab77b5348eabb0833aeb4d59
