@@ -239,13 +239,17 @@ mkdir -p "$LOOP_HOME"
 # environment is not testing a clean machine.
 (
   cd "${TMPDIR:-/tmp}" || exit 1
-  env -i PATH="/usr/bin:/bin" HOME="$LOOP_HOME" \
+  env -i PATH="/usr/bin:/bin" HOME="$LOOP_HOME" AES_CATALOG_SOURCE=embedded \
     sh "$INSTALL_SH" --base-url "file://$SERVE" --version test \
     --prefix "$LOOP_HOME/.aes" >/dev/null 2>&1
 ) || true
 if [ -x "$LOOP_HOME/.aes/bin/aes" ]; then
   # From a directory that is not the checkout, with a clean environment.
+  # AES_CATALOG_SOURCE=embedded keeps the assertion honest: this test exists
+  # to prove the catalog TRAVELLED WITH THE BINARY, and remote mode would
+  # answer from the network instead — passing even if the embed were broken.
   LIST=$(cd "${TMPDIR:-/tmp}" && env -i PATH="$LOOP_HOME/.aes/bin:/usr/bin:/bin" HOME="$LOOP_HOME" \
+    AES_CATALOG_SOURCE=embedded \
     "$LOOP_HOME/.aes/bin/aes" list --json 2>/dev/null)
   COUNT=$(printf '%s' "$LIST" | grep -o '"name"' | wc -l | tr -d ' ')
   if [ "$COUNT" -gt 0 ]; then

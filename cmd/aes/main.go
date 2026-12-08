@@ -11,12 +11,12 @@ package main
 import (
 	"context"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 
 	aessetup "github.com/quangdang46/agents_environment_setup"
 	"github.com/quangdang46/agents_environment_setup/internal/catalog"
+	"github.com/quangdang46/agents_environment_setup/internal/catalogsrc"
 	"github.com/quangdang46/agents_environment_setup/internal/cli"
 	"github.com/quangdang46/agents_environment_setup/internal/installer"
 	"github.com/quangdang46/agents_environment_setup/internal/platform"
@@ -34,22 +34,22 @@ func main() {
 		os.Exit(cli.ExitFailure)
 	}
 
-	catalogRoot, err := resolveData(aesHome)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "aes: %v\n", err)
-		os.Exit(cli.ExitInvalidCatalog)
-	}
-
 	app := &cli.App{
-		In:          os.Stdin,
-		Out:         os.Stdout,
-		Err:         os.Stderr,
-		Home:        aesHome,
-		CatalogRoot: catalogRoot,
-		Registry:    installer.NewRegistry(filepath.Join(aesHome, "bin")),
+		In:       os.Stdin,
+		Out:      os.Stdout,
+		Err:      os.Stderr,
+		Home:     aesHome,
+		Registry: installer.NewRegistry(filepath.Join(aesHome, "bin")),
+		CatalogSrc: &catalogsrc.Resolver{
+			AESHome:  aesHome,
+			Embedded: aessetup.Tools,
+			Version:  version,
+			Checkout: catalogsrc.FindRepoRoot,
+			Log:      os.Stderr,
+		},
 	}
 	cli.Version = version
-	app.RunTUI = func() error { return runTUI(context.Background(), app, catalogRoot) }
+	app.RunTUI = func() error { return runTUI(context.Background(), app) }
 
 	os.Exit(app.Run(os.Args[1:]))
 }
@@ -83,8 +83,18 @@ func resolveHome() (string, error) {
 // which runs the same pipeline `aes setup --only <selection>` runs. The TUI
 // itself cannot install anything — it does not import the installer — so this
 // is the only way anything gets installed from the interactive path.
-func runTUI(ctx context.Context, app *cli.App, catalogRoot string) error {
-	cat, err := catalog.Load(catalogRoot)
+//
+// The catalog resolves through the same catalogRoot path the CLI commands
+// use, with default flags: remote source, persisting cache. There is no way
+// to pass --fixed to a bare `aes`, so AES_CATALOG_SOURCE=embedded is the
+// offline answer here.
+func runTUI(ctx context.Context, app *cli.App) error {
+	src, err := app.ResolveCatalog(&cli.Flags{})
+	if err != nil {
+		return fmt.Errorf("resolve catalog: %w", err)
+	}
+	cat, err := catalog.Load(src.Root)
+	src.Release()
 	if err != nil {
 		return fmt.Errorf("load catalog: %w", err)
 	}
@@ -105,111 +115,4 @@ func runTUI(ctx context.Context, app *cli.App, catalogRoot string) error {
 		}
 	}
 	return tui.Run(ctx, m, os.Stdin, os.Stdout, os.Stderr)
-}
-
-// resolveData decides where the catalog comes from.
-//
-// A source checkout is preferred when there is one, so editing a tool.yaml
-// takes effect without a rebuild. Otherwise the assets embedded in the binary
-// are materialised under AES_HOME and used from there — which is the only
-// option for an installed binary, and the only one that makes
-// `curl … | sh` work.
-//
-// Materialising rather than reading straight out of the embed is deliberate:
-// catalog.Load takes a filesystem path, and teaching it an fs.FS would push
-// an abstraction through several packages to save a copy of a few hundred
-// kilobytes. The cache is keyed by version, so a new binary never reads a
-// stale catalog written by an older one.
-func resolveData(aesHome string) (catalogRoot string, err error) {
-	if root := findRepoRoot(); root != "" {
-		return filepath.Join(root, "tools"), nil
-	}
-
-	share := filepath.Join(aesHome, "share", version)
-	catalogRoot = filepath.Join(share, "tools")
-
-	// Already materialised by this version: nothing to do.
-	if isPopulated(catalogRoot) {
-		return catalogRoot, nil
-	}
-
-	if err := materialise(aessetup.Tools, catalogRoot); err != nil {
-		return "", fmt.Errorf("preparing the tool catalog: %w", err)
-	}
-	return catalogRoot, nil
-}
-
-// materialise writes an embedded tree to dir.
-//
-// It writes to a sibling temp directory and renames, so an interrupted run
-// cannot leave a half-copied catalog that later looks like a valid but
-// incomplete one — the same reasoning as every other atomic write here.
-func materialise(src func() (fs.FS, error), dir string) error {
-	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
-		return err
-	}
-	staging := dir + ".tmp"
-	if err := os.RemoveAll(staging); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(staging, 0o755); err != nil {
-		return err
-	}
-
-	tree, err := src()
-	if err != nil {
-		return err
-	}
-	if err := fs.WalkDir(tree, ".", func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		target := filepath.Join(staging, filepath.FromSlash(p))
-		if d.IsDir() {
-			return os.MkdirAll(target, 0o755)
-		}
-		data, err := fs.ReadFile(tree, p)
-		if err != nil {
-			return err
-		}
-		return os.WriteFile(target, data, 0o644)
-	}); err != nil {
-		os.RemoveAll(staging)
-		return err
-	}
-
-	if err := os.RemoveAll(dir); err != nil {
-		os.RemoveAll(staging)
-		return err
-	}
-	return os.Rename(staging, dir)
-}
-
-// isPopulated reports whether a directory actually has entries. An empty
-// directory is treated as absent so a failed earlier run self-heals.
-func isPopulated(dir string) bool {
-	entries, err := os.ReadDir(dir)
-	return err == nil && len(entries) > 0
-}
-
-// findRepoRoot returns the checkout root when aes is run from inside one, or
-// "" when it is not.
-//
-// Walking up from the working directory is right for a developer and wrong
-// for an installed binary, which is why the embedded assets exist at all.
-func findRepoRoot() string {
-	dir, err := os.Getwd()
-	if err != nil {
-		return ""
-	}
-	for {
-		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
-			return dir
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			return ""
-		}
-		dir = parent
-	}
 }

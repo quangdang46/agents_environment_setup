@@ -69,15 +69,27 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
 
+      # catalog.tar.gz is the remote catalog aes fetches at runtime
+      # (--remote, the default). It is packed from the SAME tools/ tree the
+      # binaries embed, so remote and embedded can never disagree about
+      # what a release contains. The name deliberately does not match
+      # aes-*.tar.gz: install.sh discovers the binary version by matching
+      # asset names, and a catalog asset in that namespace would be parsed
+      # as a platform build.
+      - name: Pack catalog
+        run: tar -czf dist/catalog.tar.gz tools
+
       - name: Generate checksums
         run: |
           cd dist
-          sha256sum aes-*.tar.gz > checksums.txt
+          sha256sum aes-*.tar.gz catalog.tar.gz > checksums.txt
           cat checksums.txt
         shell: bash
 

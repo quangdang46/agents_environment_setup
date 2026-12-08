@@ -333,6 +333,10 @@ func sandboxEnv(home string) []string {
 		// that had nothing to do with aes.
 		"HOME=" + home,
 		"AES_HOME=" + aesHomeOf(home),
+		// The catalog under test is the one compiled into this binary, not
+		// whatever the latest release happens to carry: remote mode would
+		// quietly swap the manifests being proven for published ones.
+		"AES_CATALOG_SOURCE=embedded",
 		"SHELL=/bin/sh",
 		// Package managers refuse to run as root in a container or CI image
 		// without this, and their non-interactive output is what a test wants

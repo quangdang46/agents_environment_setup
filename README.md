@@ -253,7 +253,16 @@ make install        # $AES_PREFIX/bin/aes, default ~/.aes/bin/aes
 ```
 
 The catalog is embedded in the binary, so an installed `aes` needs no files
-beside itself.
+beside itself — and by default it does not stop there: each release also
+ships `catalog.tar.gz`, which `aes` fetches, checksum-verifies against the
+release's own `checksums.txt`, and caches under `~/.aes/catalog/`. A catalog
+fix then reaches existing installs without a new binary. The fallback order
+is remote → newest cached catalog → embedded, and every substitution is
+named in the output (`catalog: remote@v0.1.1` in the dry-run plan,
+`catalog_source` in `--json`). `--fixed` pins the embedded copy, and
+`AES_CATALOG_SOURCE=embedded` does the same without a flag — the setting the
+sandbox and bootstrap tests use, so they always exercise the catalog
+compiled into the binary under test.
 
 ---
 
@@ -292,6 +301,8 @@ drift `doctor` exists to find.
 | `--force` | Repair a tool whose state disagrees with reality. Never widens the set. |
 | `--allow-unproven` | Proceed with tools proven only on another platform. |
 | `--no-smoke-test` | Skip the post-install smoke pass. |
+| `--remote` | Use the catalog from the latest release (the default). |
+| `--fixed` | Use only the catalog embedded in this binary. Contradicts `--remote` (exit 2). |
 | `--verbose` / `--quiet` | More detail / suppress progress on stderr. |
 
 **`--yes` and `--non-interactive` are not synonyms:**

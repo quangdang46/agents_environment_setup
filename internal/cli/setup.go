@@ -88,6 +88,11 @@ type summaryOutput struct {
 	// LogPath is where the run log landed, or "" when none was written
 	// (dry-run never writes one).
 	LogPath string `json:"log_path,omitempty"`
+	// CatalogSource names the catalog this run resolved against —
+	// "remote@<tag>", "embedded@<version>", etc. A run against a fetched
+	// catalog is a different promise than one against the compiled-in
+	// copy, and the report says which.
+	CatalogSource string `json:"catalog_source,omitempty"`
 	// ElapsedMs is the run's wall time in milliseconds.
 	ElapsedMs int64         `json:"elapsed_ms,omitempty"`
 	OK        bool          `json:"ok"`
@@ -231,6 +236,7 @@ func runSetup(ctx context.Context, app *App, f *Flags, extra any, args []string)
 
 	sum := summarise(results)
 	sum.DryRun = f.DryRun
+	sum.CatalogSource = rc.CatalogSource
 	sum.ElapsedMs = time.Since(runStart).Milliseconds()
 	sum.LogPath = logPath
 

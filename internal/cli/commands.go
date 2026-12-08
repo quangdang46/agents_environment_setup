@@ -31,8 +31,12 @@ import (
 // --json. Wrapping the rows rather than emitting a bare array means a failing
 // run can carry its error without putting a second document on stdout.
 type listOutput struct {
-	Tools []toolReport  `json:"tools"`
-	Error *errorPayload `json:"error,omitempty"`
+	Tools []toolReport `json:"tools"`
+	// Catalog names the source the rows were resolved against, so a
+	// machine-parseable consumer can tell a fetched catalog from the
+	// compiled-in one without parsing prose.
+	Catalog string        `json:"catalog,omitempty"`
+	Error   *errorPayload `json:"error,omitempty"`
 }
 
 type toolReport struct {
@@ -136,7 +140,7 @@ func runList(ctx context.Context, app *App, f *Flags, extra any, args []string) 
 	}
 
 	if f.JSON {
-		return writeJSON(app.Out, listOutput{Tools: rows})
+		return writeJSON(app.Out, listOutput{Tools: rows, Catalog: rc.CatalogSource})
 	}
 	if len(rows) == 0 {
 		fmt.Fprintln(app.Out, "no tools apply to this platform")
@@ -226,7 +230,7 @@ func runVerify(ctx context.Context, app *App, f *Flags, extra any, args []string
 	}
 
 	if f.JSON {
-		out := listOutput{Tools: rows}
+		out := listOutput{Tools: rows, Catalog: rc.CatalogSource}
 		if len(failure.Missing) > 0 || len(failure.Stale) > 0 {
 			// The error travels inside the document, not after it: stdout
 			// must stay a single parseable value, and a CI consumer needs

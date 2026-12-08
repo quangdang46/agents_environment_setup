@@ -1,11 +1,15 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"os"
 
 	"github.com/quangdang46/agents_environment_setup/internal/catalog"
+	"github.com/quangdang46/agents_environment_setup/internal/catalogsrc"
 	"github.com/quangdang46/agents_environment_setup/internal/platform"
 	"github.com/quangdang46/agents_environment_setup/internal/resolver"
 	"github.com/quangdang46/agents_environment_setup/internal/selection"
@@ -24,6 +28,55 @@ type runContext struct {
 	Flags   *Flags
 	Catalog *catalog.Catalog
 	Host    *platform.Host
+	// CatalogSource names where the catalog came from — "remote@<tag>",
+	// "cache@<tag>", "embedded@<version>", "checkout" or "override".
+	// Reports carry it so a substituted catalog is never silent.
+	CatalogSource string
+}
+
+// catalogMode resolves the --remote/--fixed flags and the
+// AES_CATALOG_SOURCE environment override into a catalogsrc.Mode.
+//
+// The env var exists for machines that cannot reach the release host at
+// all: AES_CATALOG_SOURCE=embedded gives them the compiled-in catalog
+// without a flag on every invocation. An explicit --remote beats it,
+// because a flag is a stronger statement than an environment.
+func catalogMode(f *Flags) catalogsrc.Mode {
+	if f != nil {
+		if f.Fixed {
+			return catalogsrc.ModeEmbedded
+		}
+		if f.Remote {
+			return catalogsrc.ModeRemote
+		}
+	}
+	switch os.Getenv("AES_CATALOG_SOURCE") {
+	case "embedded", "fixed":
+		return catalogsrc.ModeEmbedded
+	case "remote", "":
+		return catalogsrc.ModeRemote
+	default:
+		return catalogsrc.ModeRemote
+	}
+}
+
+// ResolveCatalog resolves which catalog this run reads. It is exported for
+// the TUI path in main, which loads the catalog before any command flags
+// exist.
+//
+// An explicit CatalogRoot wins over everything — it is the test seam.
+// Otherwise the resolver applies the flag/env mode: remote by default,
+// embedded under --fixed, with the checkout and fallback chain inside
+// catalogsrc. A dry run never persists a fetched catalog (I6).
+func (a *App) ResolveCatalog(f *Flags) (*catalogsrc.Catalog, error) {
+	if a.CatalogRoot != "" {
+		return &catalogsrc.Catalog{Root: a.CatalogRoot, Source: "override"}, nil
+	}
+	if a.CatalogSrc == nil {
+		return nil, errors.New("no catalog source configured")
+	}
+	persist := f == nil || !f.DryRun
+	return a.CatalogSrc.Resolve(context.Background(), catalogMode(f), persist)
 }
 
 // resolve loads the catalog and detects the host.
@@ -32,15 +85,23 @@ type runContext struct {
 // corrupt catalog is exit 3 and an unsupported platform is exit 4, and
 // collapsing either into a generic failure would break the exit contract.
 func (a *App) resolve(f *Flags) (*runContext, error) {
-	cat, err := catalog.Load(a.CatalogRoot)
+	src, err := a.ResolveCatalog(f)
 	if err != nil {
 		return nil, err
+	}
+	cat, err := catalog.Load(src.Root)
+	src.Release()
+	if err != nil {
+		return nil, err
+	}
+	if src.Note != "" {
+		fmt.Fprintf(a.Err, "aes: note: %s\n", src.Note)
 	}
 	host, err := platform.Current()
 	if err != nil {
 		return nil, err
 	}
-	return &runContext{App: a, Flags: f, Catalog: cat, Host: host}, nil
+	return &runContext{App: a, Flags: f, Catalog: cat, Host: host, CatalogSource: src.Source}, nil
 }
 
 // target is the machine this run is about, for the verifier.

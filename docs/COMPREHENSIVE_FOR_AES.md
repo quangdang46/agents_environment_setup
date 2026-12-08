@@ -898,6 +898,30 @@ checksums.txt                       # sha256sum format, covers every asset
 `install.sh`: detect OS/arch → fetch asset → fetch `checksums.txt` → verify → extract to
 `~/.aes/bin/aes` → run `aes --version`. Any mismatch aborts before extraction.
 
+## Catalog source contract
+
+The catalog has three possible origins, resolved once per invocation:
+
+| Source | Selected by | Content |
+|---|---|---|
+| `remote@<tag>` | default (`--remote`) | `catalog.tar.gz` from the latest release, sha256-verified against that release's `checksums.txt`, cached per tag under `~/.aes/catalog/` |
+| `checkout` | running inside the source tree | `tools/` of the working checkout — a `go.mod` alone is not enough; `tools/` must be populated |
+| `embedded@<version>` | `--fixed`, `AES_CATALOG_SOURCE=embedded`, or every fallback | the catalog compiled into the binary, materialised under `~/.aes/share/<version>/tools` |
+
+Fallback order on any remote failure (network, missing asset, checksum
+mismatch): newest cached tag → embedded. A fallback is never silent: the
+note goes to stderr and the source is carried into `--json` output as
+`catalog` / `catalog_source`.
+
+`--dry-run` resolves the catalog but never persists a fetched one (I6); the
+bytes still go through checksum verification. The sandbox and the bootstrap
+test pin `AES_CATALOG_SOURCE=embedded` so they exercise the catalog compiled
+into the binary under test, not whatever the latest release carries.
+
+`catalog.tar.gz` deliberately does not match the `aes-*.tar.gz` asset
+pattern: `install.sh` discovers the binary version by matching asset names,
+and a catalog asset in that namespace would parse as a platform build.
+
 ## TUI interaction contract
 
 | Key | Action |

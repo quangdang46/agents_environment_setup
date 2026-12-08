@@ -597,6 +597,10 @@ func (c *Container) Env(home string) []string {
 		// tool's own caches stay out of the directory this package digests.
 		"HOME=" + home,
 		"AES_HOME=" + aesHomeOf(home),
+		// See sandboxEnv: the catalog under test is the compiled-in one,
+		// never the release fetch — the container has no checkout to fall
+		// back on, so remote mode would test published manifests instead.
+		"AES_CATALOG_SOURCE=embedded",
 		"SHELL=/bin/sh",
 		"DEBIAN_FRONTEND=noninteractive",
 		"LC_ALL=C",

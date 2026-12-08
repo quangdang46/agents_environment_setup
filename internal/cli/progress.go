@@ -138,6 +138,9 @@ func printDryRunPlan(app *App, actions []resolver.Action, rc *runContext, toJSON
 		out = app.Err
 	}
 	fmt.Fprintln(out, "dry run — nothing will be installed")
+	if rc.CatalogSource != "" {
+		fmt.Fprintf(out, "catalog: %s\n", rc.CatalogSource)
+	}
 	fmt.Fprintf(out, "\n%d tools selected", len(actions))
 	fmt.Fprintln(out)
 

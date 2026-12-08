@@ -40,6 +40,7 @@ import (
 	"strings"
 
 	"github.com/quangdang46/agents_environment_setup/internal/catalog"
+	"github.com/quangdang46/agents_environment_setup/internal/catalogsrc"
 	"github.com/quangdang46/agents_environment_setup/internal/exec"
 	"github.com/quangdang46/agents_environment_setup/internal/installer"
 	"github.com/quangdang46/agents_environment_setup/internal/manifest"
@@ -236,6 +237,13 @@ type Flags struct {
 	// time-sensitive runs.
 	NoSmokeTest bool
 
+	// Remote and Fixed select the catalog source. Remote is the default —
+	// the latest release catalog, with cache and embedded fallbacks — and
+	// Fixed pins the catalog compiled into the binary. They are opposites,
+	// so passing both is a usage error.
+	Remote bool
+	Fixed  bool
+
 	// Only and Exclude narrow the resolved set.
 	Only    stringList
 	Exclude stringList
@@ -274,8 +282,13 @@ type App struct {
 
 	// Home is AES_HOME, conventionally ~/.aes.
 	Home string
-	// CatalogRoot is where tool.yaml files live.
+	// CatalogRoot is where tool.yaml files live. When set it wins over every
+	// catalog source — it is the test seam and the explicit override.
 	CatalogRoot string
+	// CatalogSrc resolves the catalog when CatalogRoot is empty: remote
+	// release catalog with cache/embedded fallbacks, the source checkout,
+	// or the embedded copy under --fixed. Nil means CatalogRoot is required.
+	CatalogSrc *catalogsrc.Resolver
 
 	// Registry resolves a strategy to an installer.
 	Registry *installer.Registry
@@ -419,6 +432,8 @@ func parseFlags(cmd *Command, args []string, errOut io.Writer) (*Flags, any, []s
 	fs.BoolVar(&f.Verbose, "verbose", false, "more detail")
 	fs.BoolVar(&f.Quiet, "quiet", false, "suppress progress output on stderr")
 	fs.BoolVar(&f.NoSmokeTest, "no-smoke-test", false, "skip the post-install smoke pass")
+	fs.BoolVar(&f.Remote, "remote", false, "use the catalog from the latest release (default)")
+	fs.BoolVar(&f.Fixed, "fixed", false, "use only the catalog embedded in this binary")
 	fs.Var(&f.Only, "only", "install only this tool (repeatable)")
 	fs.Var(&f.Exclude, "exclude", "skip this tool (repeatable)")
 
@@ -442,6 +457,9 @@ func (a *App) validateFlags(f *Flags) error {
 	if f.Yes && !f.NonInteractive && !a.tty() {
 		return usagef("--yes requires a terminal; without a TTY use --non-interactive " +
 			"(piping aes setup --yes is how a CI job waits on a prompt nobody sees)")
+	}
+	if f.Remote && f.Fixed {
+		return usagef("--remote and --fixed contradict each other: pick one catalog source")
 	}
 	return nil
 }
@@ -492,6 +510,8 @@ func (a *App) writeHelp(w io.Writer) {
 	fmt.Fprintf(w, "  --verbose          more detail\n")
 	fmt.Fprintf(w, "  --quiet            suppress progress output on stderr\n")
 	fmt.Fprintf(w, "  --no-smoke-test    skip the post-install smoke pass\n")
+	fmt.Fprintf(w, "  --remote           use the catalog from the latest release (default)\n")
+	fmt.Fprintf(w, "  --fixed            use only the catalog embedded in this binary\n")
 	fmt.Fprintf(w, "\nEXIT CODES\n")
 	fmt.Fprintf(w, "  0 ok   1 failure   2 usage   3 invalid catalog   4 unsupported platform\n")
 	fmt.Fprintf(w, "  5 manual privileged step required   6 verification failed\n")
