@@ -65,7 +65,7 @@ install:
       hex: /Applications/Hex.app/Contents/MacOS/hex
   linux:
     strategy: github-release
-    release_tag: v3.6.1
+    release_tag: v3.7.0
     repository: anomalyco/hex
     binary:
       amd64: hex
