@@ -40,22 +40,22 @@ verify:
 install:
   darwin:
     strategy: github-release
-    release_tag: v0.8.0
+    release_tag: v0.9.0
     repository: Dicklesworthstone/storage_ballast_helper
     asset:
-      amd64: sbh-v0.8.0-x86_64-apple-darwin.tar.xz
+      amd64: sbh-v0.9.0-x86_64-apple-darwin.tar.xz
       arm64: sbh-aarch64-apple-darwin.tar.xz
     sha256:
-      amd64: f43919ea3a4e9ce8aa380e75352f5b75248c804002766e7bf16bbb7eb26765e2
-      arm64: 100a06e3df71c13bb413ae0c0458b751686595b4f3979764b16913b2767241e5
+      amd64: c7a9b1bfbd6b8bed21da2372b6fec5da32bbd431af69803466e9e8a91c2bd7a3
+      arm64: 9a7be994e36033569cd90100187e4ce485daf7c84288d447ea27d0a95c01daa4
   linux:
     strategy: github-release
-    release_tag: v0.8.0
+    release_tag: v0.9.0
     repository: Dicklesworthstone/storage_ballast_helper
     asset:
       # Unversioned name — see note 2 above.
-      amd64: sbh-v0.8.0-x86_64-unknown-linux-gnu.tar.xz
+      amd64: sbh-v0.9.0-x86_64-unknown-linux-gnu.tar.xz
       arm64: sbh-aarch64-unknown-linux-gnu.tar.xz
     sha256:
-      amd64: fb28ce93e307d280afef609272e7b437851d8eb541c7ee92f23e05aa85f1bf5f
-      arm64: 0174a5ffec666079bbc5e52721a354e833048f0fd3c5e26d5e422291f252fb79
+      amd64: c566c5dfc31253da0da58860921126026878c9f5f85a66ee5d2e1e8a93dda813
+      arm64: f12bcaa31d636e2634535a37cfa1065d2941116d35ed268daf6e53559c810308
