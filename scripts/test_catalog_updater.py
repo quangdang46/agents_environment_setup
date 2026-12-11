@@ -12,10 +12,13 @@ Run: python3 -m unittest scripts.test_catalog_updater -v
   or: python3 scripts/test_catalog_updater.py
 """
 
+import io
 import os
 import sys
+import tarfile
 import tempfile
 import unittest
+import zipfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import catalog_updater as cu  # noqa: E402
@@ -23,6 +26,31 @@ import catalog_updater as cu  # noqa: E402
 
 def assets(*names):
     return [{"name": n, "digest": "sha256:" + "a" * 64} for n in names]
+
+
+def tar_gz(members):
+    """tar.gz bytes; members maps name -> bytes, or ("symlink", target)."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for name, content in members.items():
+            if isinstance(content, tuple):
+                info = tarfile.TarInfo(name)
+                info.type = tarfile.SYMTYPE
+                info.linkname = content[1]
+                tf.addfile(info)
+            else:
+                info = tarfile.TarInfo(name)
+                info.size = len(content)
+                tf.addfile(info, io.BytesIO(content))
+    return buf.getvalue()
+
+
+def zip_bytes(members):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        for name, content in members.items():
+            zf.writestr(name, content)
+    return buf.getvalue()
 
 
 class PickAssetTest(unittest.TestCase):
@@ -115,6 +143,113 @@ class GithubReleaseUpdateTest(unittest.TestCase):
         self.assertIn("no checksum", err)
 
 
+class ArchiveMemberTest(unittest.TestCase):
+    def test_nested_binary_counts(self):
+        data = tar_gz({"atuin-x86_64/atuin": b"x", "atuin-x86_64/README.md": b"y"})
+        self.assertTrue(cu.archive_contains_binary(data, "atuin"))
+
+    def test_server_archive_lacks_client_binary(self):
+        # The atuin failure shape: right arch token, archive holds the
+        # server binary only.
+        data = tar_gz({"atuin-server-x86_64/atuin-server": b"x"})
+        self.assertFalse(cu.archive_contains_binary(data, "atuin"))
+
+    def test_zip_member_counts(self):
+        data = zip_bytes({"bin/tool": b"x"})
+        self.assertTrue(cu.archive_contains_binary(data, "tool"))
+        self.assertFalse(cu.archive_contains_binary(data, "other"))
+
+    def test_symlink_member_does_not_count(self):
+        # The installer's tar path requires a regular file; a symlink
+        # named as the binary installs nothing.
+        data = tar_gz({"tool": ("symlink", "elsewhere")})
+        self.assertFalse(cu.archive_contains_binary(data, "tool"))
+
+    def test_bare_executable_is_not_an_archive(self):
+        self.assertIsNone(cu.archive_contains_binary(b"\x7fELF" + b"\0" * 64, "tool"))
+        self.assertIsNone(cu.archive_contains_binary(b"#!/bin/sh\necho hi\n", "tool"))
+
+    def test_garbage_is_unreadable_not_a_pass(self):
+        with self.assertRaises(cu.ArchiveUnreadable):
+            cu.archive_contains_binary(b"not an archive at all", "tool")
+
+    def test_gzip_that_is_not_tar_is_unreadable(self):
+        import gzip
+        with self.assertRaises(cu.ArchiveUnreadable):
+            cu.archive_contains_binary(gzip.compress(b"plain payload"), "tool")
+
+
+class GithubReleaseMemberTest(unittest.TestCase):
+    """The bump guard the atuin server asset needed."""
+
+    def setUp(self):
+        self._latest = cu.gh_latest_tag
+        self._release = cu.release_for
+        self._fetch = cu.fetch_asset_bytes
+        cu._release_cache.clear()
+        cu.gh_latest_tag = lambda repo: "v2.0.0"
+        self.server = tar_gz({"atuin-server-x86_64/atuin-server": b"s"})
+        self.client = tar_gz({"atuin-x86_64/atuin": b"c"})
+
+    def tearDown(self):
+        cu.gh_latest_tag = self._latest
+        cu.release_for = self._release
+        cu.fetch_asset_bytes = self._fetch
+        cu._release_cache.clear()
+
+    def _fetch_by_name(self, url):
+        return self.server if "server" in url else self.client
+
+    def test_picker_walks_past_server_asset_to_client(self):
+        # Release order lists the server asset first; both match the
+        # linux/amd64 token. The member check must land on the client.
+        cu.release_for = lambda repo, tag: {"assets": assets(
+            "atuin-server-x86_64-unknown-linux-gnu.tar.gz",
+            "atuin-x86_64-unknown-linux-gnu.tar.gz")}
+        cu.fetch_asset_bytes = self._fetch_by_name
+        result, err = cu.github_release_update(
+            "atuinsh/atuin", "v1.0.0", {"linux": {"amd64"}},
+            {"linux": {"amd64": "atuin"}})
+        self.assertIsNone(err)
+        self.assertEqual(result[1]["linux"]["amd64"][0],
+                         "atuin-x86_64-unknown-linux-gnu.tar.gz")
+
+    def test_no_candidate_with_binary_skips_whole_tool(self):
+        cu.release_for = lambda repo, tag: {"assets": assets(
+            "atuin-server-x86_64-unknown-linux-gnu.tar.gz")}
+        cu.fetch_asset_bytes = self._fetch_by_name
+        result, err = cu.github_release_update(
+            "atuinsh/atuin", "v1.0.0", {"linux": {"amd64"}},
+            {"linux": {"amd64": "atuin"}})
+        self.assertIsNone(result)
+        self.assertIn("expected binary 'atuin'", err)
+        self.assertIn("not bumping", err)
+
+    def test_download_failure_skips_instead_of_guessing(self):
+        cu.release_for = lambda repo, tag: {"assets": assets(
+            "atuin-x86_64-unknown-linux-gnu.tar.gz")}
+
+        def boom(url):
+            raise OSError("network unreachable")
+
+        cu.fetch_asset_bytes = boom
+        result, err = cu.github_release_update(
+            "atuinsh/atuin", "v1.0.0", {"linux": {"amd64"}},
+            {"linux": {"amd64": "atuin"}})
+        self.assertIsNone(result)
+        self.assertIn("could not download", err)
+
+    def test_bare_candidate_passes_without_members(self):
+        cu.release_for = lambda repo, tag: {"assets": assets(
+            "tool-linux-x64")}
+        cu.fetch_asset_bytes = lambda url: b"\x7fELF" + b"\0" * 64
+        result, err = cu.github_release_update(
+            "x/tool", "v1.0.0", {"linux": {"amd64"}},
+            {"linux": {"amd64": "tool"}})
+        self.assertIsNone(err)
+        self.assertEqual(result[1]["linux"]["amd64"][0], "tool-linux-x64")
+
+
 class EnginesTest(unittest.TestCase):
     def test_engines_floor_shapes(self):
         self.assertEqual(cu.engines_floor(">=22.12.0"), (22, 12, 0))
@@ -172,12 +307,17 @@ class CheckFileTest(unittest.TestCase):
     def setUp(self):
         self._latest = cu.gh_latest_tag
         self._release = cu.release_for
+        self._fetch = cu.fetch_asset_bytes
         cu._release_cache.clear()
         cu.gh_latest_tag = lambda repo: "v2.0.0"
+        # check_file now proves archive contents before rewriting;
+        # serve an archive that contains the expected binary.
+        cu.fetch_asset_bytes = lambda url: tar_gz({"tool": b"x"})
 
     def tearDown(self):
         cu.gh_latest_tag = self._latest
         cu.release_for = self._release
+        cu.fetch_asset_bytes = self._fetch
         cu._release_cache.clear()
 
     def _run(self, release_assets):
@@ -204,6 +344,17 @@ class CheckFileTest(unittest.TestCase):
         self.assertIn("tool-2.0.0-linux-x64.tar.gz", text)
         self.assertIn("a" * 64, text)
         self.assertNotIn("tool-1.0.0", text)
+
+    def test_bump_to_wrong_payload_never_writes(self):
+        # New release's amd64 archive holds a different binary (the
+        # atuin-server shape at check_file level): the manifest must
+        # stay at the old tag, byte for byte.
+        cu.fetch_asset_bytes = lambda url: tar_gz({"tool-server": b"s"})
+        changed, text, report = self._run(assets(
+            "tool-2.0.0-linux-x64.tar.gz", "tool-2.0.0-linux-arm64.tar.gz"))
+        self.assertFalse(changed)
+        self.assertIn("release_tag: v1.0.0", text)
+        self.assertTrue(any("expected binary" in r[3] for r in report))
 
 
 if __name__ == "__main__":

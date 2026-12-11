@@ -294,8 +294,8 @@ jobs:
         run: |
           set -eu
           if [ "$FULL" = "true" ]; then
-            echo "full audit: every coordinate, every npm pin"
-            python3 scripts/audit_catalog.py --engines
+            echo "full audit: every coordinate, every npm pin, every archive"
+            python3 scripts/audit_catalog.py --engines --members
           elif [ "$NODE_CHANGED" = "true" ]; then
             echo "node floor moved: scoped coordinates, engines over all npm pins"
             python3 scripts/audit_catalog.py --only "$TOOLS" --engines-all
