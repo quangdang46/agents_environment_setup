@@ -55,6 +55,10 @@ type setupHarness struct {
 	// aes's side. Keyed by tool name so a spec's choice cannot leak into
 	// another tool in the same catalog.
 	noBinaryTools map[string]bool
+	// installHook, when set, runs inside install before the binary is
+	// written: the seam for a test that needs the machine to change
+	// mid-install (a state file that becomes unwritable, say).
+	installHook func(tool string)
 }
 
 // toolSpec describes one catalog entry.
@@ -221,8 +225,20 @@ func (h *setupHarness) install(ctx context.Context, a installer.Action) error {
 	if installErr != nil {
 		return installErr
 	}
+	if h.installHook != nil {
+		h.installHook(a.Tool)
+	}
 	// A real executable, so the post-install Verify genuinely passes.
-	bin := filepath.Join(h.binDir, a.Tool)
+	// The filename is the action's Name — the manifest's own spelling
+	// of the binary (installNameOf) — not the tool name: a fixture
+	// whose provides differs from its name (a tool called npm whose
+	// binary must not collide with the host's) installs under the
+	// name verify will look for, exactly as a real installer does.
+	binName := a.Name
+	if binName == "" {
+		binName = a.Tool
+	}
+	bin := filepath.Join(h.binDir, binName)
 	h.mu.Lock()
 	broken := h.breakInstall
 	h.breakInstall = false
@@ -1094,5 +1110,104 @@ func TestSetupBlockedMessageNamesTheRootCause(t *testing.T) {
 		if c == "claude" || c == "wrapper" {
 			t.Errorf("blocked tool %s was installed", c)
 		}
+	}
+}
+
+// R4 (#56): a state write failure mid-run (the full-disk case) must
+// still produce the run's one JSON document, with state_error set
+// and exit 6. The old path returned the raw save error: exit 1 and
+// no summary at all, on exactly the run a caller most needs to read.
+// The install loop stops at the failure — progress that cannot be
+// recorded is progress the next run cannot resume from — and the
+// resume command names the tools never reached.
+func TestSetupStateWriteFailureStillEmitsOneJSONDocument(t *testing.T) {
+	h := newSetupHarness(t,
+		toolSpec{name: "first", category: "utility", provides: "aes-test-first-bin"},
+		toolSpec{name: "second", category: "utility", provides: "aes-test-second-bin"},
+	)
+	// The state file becomes a directory during the first install:
+	// openState already succeeded, and SaveIfChanged now fails for
+	// real (the atomic rename cannot land on a directory) — the
+	// same shape as a disk that fills mid-run.
+	h.installHook = func(tool string) {
+		if tool == "first" {
+			if err := os.MkdirAll(filepath.Join(h.home, "state.json"), 0o755); err != nil {
+				t.Errorf("mkdir state.json: %v", err)
+			}
+		}
+	}
+	code, sum := h.run(t, "--only", "first", "--only", "second")
+	if code != ExitVerifyFailed {
+		t.Fatalf("exit = %d, want 6 (not the raw error's 1)\nstdout:\n%s\nstderr:\n%s", code, h.stdout.String(), h.stderr.String())
+	}
+	if sum == nil {
+		t.Fatalf("stdout is not one JSON document:\n%s", h.stdout.String())
+	}
+	// Exactly one document: a second decode must hit EOF.
+	dec := json.NewDecoder(strings.NewReader(h.stdout.String()))
+	var first summaryOutput
+	if err := dec.Decode(&first); err != nil {
+		t.Fatalf("decode summary: %v", err)
+	}
+	var extra any
+	if err := dec.Decode(&extra); err == nil {
+		t.Errorf("stdout holds a second JSON document: %v", extra)
+	}
+	if sum.OK {
+		t.Error("ok = true, want false when the state could not be written")
+	}
+	if sum.StateError == "" {
+		t.Error("state_error is empty, want the state write failure recorded")
+	}
+	if calls := h.invocations(); len(calls) != 1 || calls[0] != "first" {
+		t.Errorf("installer calls = %v, want [first] (the loop stops at the state failure)", calls)
+	}
+	if !strings.Contains(sum.ResumeCommand, "second") {
+		t.Errorf("resume command = %q, want it to name the tool never reached", sum.ResumeCommand)
+	}
+}
+
+// The same IO failure one step later: the JSON envelope itself
+// cannot be written. The human summary goes to stderr and the exit
+// code is 6, not the raw error's 1.
+func TestSetupJSONFileWriteFailureReportsOnStderr(t *testing.T) {
+	h := newSetupHarness(t, toolSpec{name: "gadget", category: "utility", provides: "aes-test-gadget-bin"})
+	// The JSON file path is an existing directory: the atomic rename
+	// cannot land on it.
+	jsonPath := filepath.Join(t.TempDir(), "summary.json")
+	if err := os.MkdirAll(jsonPath, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	h.stdout.Reset()
+	h.stderr.Reset()
+	t.Setenv("PATH", h.binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	code := h.app.Run([]string{"setup", "--json-file", jsonPath, "--only", "gadget"})
+	if code != ExitVerifyFailed {
+		t.Fatalf("exit = %d, want 6\nstderr:\n%s", code, h.stderr.String())
+	}
+	if !strings.Contains(h.stderr.String(), "installed 1") {
+		t.Errorf("stderr does not carry the human summary:\n%s", h.stderr.String())
+	}
+}
+
+// failWriter refuses every write, the stdout a full disk leaves
+// behind.
+type failWriter struct{}
+
+func (failWriter) Write([]byte) (int, error) { return 0, errors.New("no space left on device") }
+
+// stdout itself refuses the JSON document: stderr gets the human
+// summary and the exit code is 6.
+func TestSetupJSONWriteFailureReportsOnStderr(t *testing.T) {
+	h := newSetupHarness(t, toolSpec{name: "gadget", category: "utility", provides: "aes-test-gadget-bin"})
+	h.app.Out = failWriter{}
+	h.stderr.Reset()
+	t.Setenv("PATH", h.binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	code := h.app.Run([]string{"setup", "--json", "--only", "gadget"})
+	if code != ExitVerifyFailed {
+		t.Fatalf("exit = %d, want 6\nstderr:\n%s", code, h.stderr.String())
+	}
+	if !strings.Contains(h.stderr.String(), "installed 1") {
+		t.Errorf("stderr does not carry the human summary:\n%s", h.stderr.String())
 	}
 }

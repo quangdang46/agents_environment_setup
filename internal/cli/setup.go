@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -133,6 +134,15 @@ type summaryOutput struct {
 	// makes the run not-OK: tools installed into a shell that cannot
 	// find them are not a finished setup, whatever the installs did.
 	EnvError string `json:"env_error,omitempty"`
+	// StateError records a failure to write the state file (a full
+	// disk, an IO error). The run stops installing when it happens —
+	// progress that cannot be recorded is progress the next run
+	// cannot resume from — but it still summarises, still writes
+	// the environment best-effort, and still emits its one JSON
+	// document. Returning the raw error instead exited 1 with no
+	// summary at all (R4), which is the one outcome a --json caller
+	// cannot act on.
+	StateError string `json:"state_error,omitempty"`
 	// Interrupted reports that a signal stopped the run. State holds
 	// everything verified before the signal; the resume command
 	// finishes the rest.
@@ -342,7 +352,17 @@ func runSetup(ctx context.Context, app *App, f *Flags, extra any, args []string)
 		res := setupOneTimed(ctx, run, a)
 		results = append(results, res)
 		if err := run.saveProgress(res); err != nil {
-			return err
+			// The state file could not be written — a full disk or
+			// another IO failure. Installing further tools would
+			// produce progress the next run cannot resume from, so
+			// the install loop stops here, as it does on a signal.
+			// Unlike a signal this is not an interruption: the run
+			// still summarises, still writes the environment
+			// best-effort, and reports the failure in the summary
+			// (state_error, exit 6) instead of returning the raw
+			// error, which exited 1 with no JSON document at all.
+			pr.Warn("stopping: %v", err)
+			break
 		}
 	}
 
@@ -351,8 +371,10 @@ func runSetup(ctx context.Context, app *App, f *Flags, extra any, args []string)
 	// that the rest of the run has had time to change the conditions,
 	// and tools blocked by a dependency that has since succeeded run
 	// for the first time. Everything else keeps its first verdict:
-	// retrying a deterministic failure only reprints it.
-	if !interrupted && !f.DryRun {
+	// retrying a deterministic failure only reprints it. A state
+	// write failure skips the pass for the same reason it stopped
+	// the loop: its results could not be recorded either.
+	if !interrupted && !f.DryRun && run.stateErr == "" {
 		results = run.deferredPass(ctx, actions, results)
 		if ctx.Err() != nil {
 			interrupted = true
@@ -360,6 +382,7 @@ func runSetup(ctx context.Context, app *App, f *Flags, extra any, args []string)
 	}
 
 	sum := summarise(results)
+	sum.StateError = run.stateErr
 	sum.DryRun = f.DryRun
 	sum.CatalogSource = rc.CatalogSource
 	sum.CatalogNote = rc.CatalogNote
@@ -375,7 +398,7 @@ func runSetup(ctx context.Context, app *App, f *Flags, extra any, args []string)
 	// one styled line each. It is confirmation, never a second verdict: a
 	// failure here cannot change a status the install already decided, and
 	// is at most a warning (doctor will surface it as drift next run).
-	if !f.DryRun && !f.NoSmokeTest && !interrupted {
+	if !f.DryRun && !f.NoSmokeTest && !interrupted && sum.StateError == "" {
 		pr.Section("Smoke test")
 		sum.Smoke = runSmoke(ctx, app, rc, pr, results)
 	}
@@ -392,10 +415,17 @@ func runSetup(ctx context.Context, app *App, f *Flags, extra any, args []string)
 
 	// Persist the cache. Progress was already saved after each verified
 	// tool; this final save covers entries recorded without an install
-	// (present tools) and is a no-op when nothing changed.
+	// (present tools) and is a no-op when nothing changed. A failure
+	// here is reported in the summary, not returned raw: the summary
+	// is the one document a --json caller is waiting for, and a full
+	// disk is exactly when it matters most.
 	if !f.DryRun {
 		if _, err := store.SaveIfChanged(); err != nil {
-			return fmt.Errorf("aes: could not write state: %w", err)
+			msg := fmt.Sprintf("aes: could not write state: %v", err)
+			if sum.StateError == "" {
+				sum.StateError = msg
+			}
+			fmt.Fprintln(app.Err, msg)
 		}
 	}
 
@@ -464,12 +494,18 @@ func runSetup(ctx context.Context, app *App, f *Flags, extra any, args []string)
 		}
 	}
 
-	sum.OK = sum.Failed == 0 && !sum.NeedsPrivilege && sum.EnvError == "" && !interrupted &&
+	sum.OK = sum.Failed == 0 && !sum.NeedsPrivilege && sum.EnvError == "" && sum.StateError == "" && !interrupted &&
 		len(resumeNames) == 0
 	code := ExitOK
 	switch {
 	case interrupted:
 		code = app.interruptExitCode()
+	case sum.StateError != "":
+		// A state write failure outranks a privilege step: running
+		// the printed sudo command cannot fix a disk that will not
+		// take the state file, and exit 5 would send the user to
+		// do exactly that.
+		code = ExitVerifyFailed
 	case sum.NeedsPrivilege:
 		code = ExitNeedsPrivilege
 	case !sum.OK:
@@ -480,12 +516,23 @@ func runSetup(ctx context.Context, app *App, f *Flags, extra any, args []string)
 	}
 	if f.JSONFile != "" {
 		if err := writeJSONFile(f.JSONFile, sum); err != nil {
-			return err
+			// The envelope could not be written (the same full
+			// disk, one step later). The human summary goes to
+			// stderr so the run still reports what it did, and
+			// the exit code is 6 rather than the raw error's 1.
+			fmt.Fprintf(app.Err, "aes: could not write the JSON summary file: %v\n", err)
+			printSummaryTo(app.Err, sum)
+			return &setupError{code: ExitVerifyFailed}
 		}
 		printSummary(app, sum)
 	} else if f.JSON {
 		if err := writeJSON(app.Out, sum); err != nil {
-			return err
+			// stdout would not take the document. stderr gets the
+			// human summary instead, so the run's outcome is still
+			// stated somewhere a reader can find it.
+			fmt.Fprintf(app.Err, "aes: could not write the JSON summary: %v\n", err)
+			printSummaryTo(app.Err, sum)
+			return &setupError{code: ExitVerifyFailed}
 		}
 	} else {
 		printSummary(app, sum)
@@ -509,6 +556,10 @@ type setupRun struct {
 	pr       *progress.Printer
 	pre      map[string]verifier.Result
 	batchErr map[string]error
+	// stateErr is the first state write failure of the run, in the
+	// form the summary reports it. The first one is kept: later
+	// failures are the same disk saying the same thing.
+	stateErr string
 }
 
 // saveProgress persists state after a tool verified, so an interrupted
@@ -522,7 +573,11 @@ func (r *setupRun) saveProgress(res toolResult) error {
 		return nil
 	}
 	if _, err := r.store.SaveIfChanged(); err != nil {
-		return fmt.Errorf("aes: could not write state: %w", err)
+		werr := fmt.Errorf("aes: could not write state: %w", err)
+		if r.stateErr == "" {
+			r.stateErr = werr.Error()
+		}
+		return werr
 	}
 	return nil
 }
@@ -640,7 +695,12 @@ func (r *setupRun) deferredPass(ctx context.Context, actions []resolver.Action, 
 		// exactly what the first attempt may have changed.
 		delete(r.pre, a.Tool)
 		results[i] = setupOneTimed(ctx, r, a)
-		_ = r.saveProgress(results[i])
+		if err := r.saveProgress(results[i]); err != nil {
+			// The retry verified but its progress cannot be
+			// recorded; further retries would meet the same
+			// disk. The failure is in r.stateErr for the summary.
+			break
+		}
 	}
 	return results
 }
@@ -1427,13 +1487,20 @@ func summarise(results []toolResult) summaryOutput {
 // printSummary states plainly what happened. It never implies more success
 // than occurred, and it prints the exact command when a human has to act.
 func printSummary(app *App, sum summaryOutput) {
+	printSummaryTo(app.Out, sum)
+}
+
+// printSummaryTo is printSummary for a chosen stream. The JSON write
+// failures route here with stderr: stdout would not take the document,
+// and the summary is still owed to whoever is reading.
+func printSummaryTo(w io.Writer, sum summaryOutput) {
 	if sum.DryRun {
-		fmt.Fprintln(app.Out, "dry run — nothing was installed and nothing was changed")
+		fmt.Fprintln(w, "dry run — nothing was installed and nothing was changed")
 	} else {
 		// Elapsed goes in the counts line rather than its own footer: a slow
 		// run is a number a reader looks for first, and one line saying
 		// everything beats two lines half-saying it.
-		fmt.Fprintf(app.Out, "installed %d · already present %d · skipped %d · failed %d  (%s)\n",
+		fmt.Fprintf(w, "installed %d · already present %d · skipped %d · failed %d  (%s)\n",
 			sum.Installed, sum.Present, sum.Skipped, sum.Failed, formatDuration(time.Duration(sum.ElapsedMs)*time.Millisecond))
 	}
 
@@ -1454,31 +1521,44 @@ func printSummary(app *App, sum summaryOutput) {
 		}
 		cells = append(cells, []string{r.Name, string(r.Status), formatDuration(time.Duration(r.DurationMs) * time.Millisecond), detail})
 	}
-	_ = table(app.Out, []string{"TOOL", "STATUS", "TIME", "DETAIL"}, cells)
+	_ = table(w, []string{"TOOL", "STATUS", "TIME", "DETAIL"}, cells)
+
+	if sum.StateError != "" {
+		fmt.Fprintf(w, "\nstate: %s\n", sum.StateError)
+	}
+	if sum.EnvError != "" {
+		fmt.Fprintf(w, "\nenvironment: %s\n", sum.EnvError)
+	}
 
 	if sum.EnvPath != "" {
-		fmt.Fprintf(app.Out, "\nenvironment: %s\n", sum.EnvPath)
-		fmt.Fprintf(app.Out, "activate it with:  . %s\n", sum.EnvPath)
+		fmt.Fprintf(w, "\nenvironment: %s\n", sum.EnvPath)
+		fmt.Fprintf(w, "activate it with:  . %s\n", sum.EnvPath)
 	}
 
 	if sum.SudoNoCache {
-		fmt.Fprintf(app.Out, "\nnote: %s\n", sudoNoCacheWarning)
+		fmt.Fprintf(w, "\nnote: %s\n", sudoNoCacheWarning)
 	}
 
 	// A manual step is printed before the run exits, because exit 5 means
 	// the user has to do something and the whole point is telling them what.
 	for _, r := range sum.Results {
 		if r.NeedsPrivilege && r.Command != "" {
-			fmt.Fprintf(app.Out, "\n%s needs a privileged step. Run this yourself:\n\n    %s\n", r.Name, r.Command)
+			fmt.Fprintf(w, "\n%s needs a privileged step. Run this yourself:\n\n    %s\n", r.Name, r.Command)
 		}
 	}
 
 	if sum.Failed > 0 {
-		fmt.Fprintf(app.Out, "\n%d tool(s) did not verify. Run 'aes doctor' for detail.\n", sum.Failed)
-		printFailureReport(app, sum)
+		fmt.Fprintf(w, "\n%d tool(s) did not verify. Run 'aes doctor' for detail.\n", sum.Failed)
+	}
+	// The resume command is printed whenever the run left tools
+	// unfinished, not only when one failed: a run stopped by a state
+	// write failure has unfinished tools and no failures, and the
+	// command that finishes them is the point of the report.
+	if sum.Failed > 0 || sum.ResumeCommand != "" {
+		printFailureReport(w, sum)
 	}
 	if sum.LogPath != "" {
-		fmt.Fprintf(app.Out, "\nfull run log: %s\n", sum.LogPath)
+		fmt.Fprintf(w, "\nfull run log: %s\n", sum.LogPath)
 	}
 }
 
@@ -1487,12 +1567,12 @@ func printSummary(app *App, sum summaryOutput) {
 // the summary printed, and the resume command's --only names come from the
 // failed set alone — never widened, so the hint cannot install something the
 // run did not resolve.
-func printFailureReport(app *App, sum summaryOutput) {
+func printFailureReport(w io.Writer, sum summaryOutput) {
 	for _, b := range failureBuckets(sum.Results) {
-		fmt.Fprintf(app.Out, "\n  %s (%d): %s\n", b.Name, len(b.Tools), strings.Join(b.Tools, ", "))
+		fmt.Fprintf(w, "\n  %s (%d): %s\n", b.Name, len(b.Tools), strings.Join(b.Tools, ", "))
 	}
 	if sum.ResumeCommand != "" {
-		fmt.Fprintf(app.Out, "\nto resume only what failed (re-verifies everything, reinstalls just these):\n\n    %s\n", sum.ResumeCommand)
+		fmt.Fprintf(w, "\nto resume only what failed (re-verifies everything, reinstalls just these):\n\n    %s\n", sum.ResumeCommand)
 	}
 }
 
