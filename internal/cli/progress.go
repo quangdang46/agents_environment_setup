@@ -30,14 +30,19 @@ func openRunLog(app *App, f *Flags, path *string) (restore func(), ok bool) {
 		return func() {}, true
 	}
 	dir := filepath.Join(app.Home, "logs")
-	name := "setup-" + time.Now().UTC().Format("20060102T150405Z") + ".log"
-	full := filepath.Join(dir, name)
+	// The name carries nanoseconds and the pid, and creation retries
+	// with a numeric suffix: a name built from whole seconds alone
+	// collided whenever two runs started inside the same second,
+	// and O_EXCL turned the collision into a run with no log at all
+	// (R2). Two runs in one second is not an edge case — it is what
+	// a scripted retry does.
+	name := fmt.Sprintf("setup-%s-%d.log", time.Now().UTC().Format("20060102T150405.000000000Z"), os.Getpid())
 
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		fmt.Fprintf(app.Err, "aes: warning: could not create the log directory: %v\n", err)
 		return func() {}, true
 	}
-	file, err := os.OpenFile(full, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	file, full, err := createRunLogFile(dir, name)
 	if err != nil {
 		fmt.Fprintf(app.Err, "aes: warning: could not open the run log: %v\n", err)
 		return func() {}, true
@@ -50,6 +55,33 @@ func openRunLog(app *App, f *Flags, path *string) (restore func(), ok bool) {
 		app.Err = prev
 		file.Close()
 	}, true
+}
+
+// createRunLogFile creates dir/name exclusively, retrying with a
+// -1, -2, ... suffix before the extension when the name is taken.
+// Only an existence collision retries; any other error (a full
+// disk, a permission refusal) is returned at once, because a new
+// name cannot fix it. The retry is bounded: a hundred collisions
+// on a nanosecond-and-pid name means something is wrong that a
+// hundred-and-first name will not cure.
+func createRunLogFile(dir, name string) (*os.File, string, error) {
+	ext := filepath.Ext(name)
+	stem := strings.TrimSuffix(name, ext)
+	for attempt := 0; attempt <= 100; attempt++ {
+		candidate := name
+		if attempt > 0 {
+			candidate = fmt.Sprintf("%s-%d%s", stem, attempt, ext)
+		}
+		full := filepath.Join(dir, candidate)
+		file, err := os.OpenFile(full, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+		if err == nil {
+			return file, full, nil
+		}
+		if !os.IsExist(err) {
+			return nil, "", err
+		}
+	}
+	return nil, "", fmt.Errorf("could not create a run log in %s: every name up to %s-100%s exists", dir, stem, ext)
 }
 
 // verboseLogger is the seam through which --verbose reaches the installers:
