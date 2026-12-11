@@ -702,6 +702,41 @@ func TestRepairDpkgSequence(t *testing.T) {
 	})
 }
 
+// A mid-run repair is contingent work the privilege batch could not
+// list — the timeout that made it necessary had not happened when
+// the batch was printed. I14 still holds: each repair command is
+// printed immediately before it runs, so the runner must observe
+// the announcement already in the output when it is invoked.
+func TestRepairDpkgPrintsCommandsBeforeRunning(t *testing.T) {
+	t.Parallel()
+
+	var out bytes.Buffer
+	var printedAtCall []bool
+	p := &PackageInstaller{
+		IsRoot: func() bool { return true },
+		Out:    &out,
+		RunUnprivileged: func(_ context.Context, cmd string) (exec.Result, error) {
+			printedAtCall = append(printedAtCall,
+				strings.Contains(out.String(), "running repair command: "+cmd))
+			if strings.Contains(cmd, "--fix-broken") {
+				return exec.Result{ExitCode: 0}, nil
+			}
+			return exec.Result{ExitCode: 0, Stderr: "package x is not configured yet"}, nil
+		},
+	}
+	if err := p.RepairDpkg(context.Background(), "sudo dpkg --configure -a"); err != nil {
+		t.Fatalf("RepairDpkg: %v", err)
+	}
+	if len(printedAtCall) != 2 {
+		t.Fatalf("repair ran %d steps, want 2 (configure + fix-broken)", len(printedAtCall))
+	}
+	for i, printed := range printedAtCall {
+		if !printed {
+			t.Errorf("repair step %d ran before its command was printed; output:\n%s", i, out.String())
+		}
+	}
+}
+
 // The exported repair list is what the CLI prints in the privilege
 // batch, so its shape is a contract: configure first, then the
 // fix-broken step carrying the same env pin and lock timeout as

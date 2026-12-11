@@ -1050,6 +1050,15 @@ func (p *PackageInstaller) DpkgNeedsRepair(ctx context.Context) bool {
 // command that fixes it.
 func (p *PackageInstaller) RepairDpkg(ctx context.Context, manual string) error {
 	cmds := DpkgRepairCommands()
+	// Print before running (I14). The batch preamble prints these
+	// commands up front when repair is known to be needed, but a
+	// mid-run repair is contingent work the batch could not list —
+	// the timeout that made it necessary had not happened yet. The
+	// print therefore happens here, at the moment of execution, so
+	// no repair command ever runs unprinted; in the preamble case
+	// the line repeats what the batch already showed, which is the
+	// honest record of what ran.
+	p.printRepairCommand(cmds[0])
 	res, err := p.runPrivilegedStepT(ctx, cmds[0], manual, aptBaseTimeout)
 	if err != nil {
 		if _, ok := err.(*exec.PrivilegeError); ok {
@@ -1062,6 +1071,7 @@ func (p *PackageInstaller) RepairDpkg(ctx context.Context, manual string) error 
 	// state: finish the repair with apt's resolver.
 	configureErr := err
 	configureDetail := aptFailureDetail(res)
+	p.printRepairCommand(cmds[1])
 	res, err = p.runPrivilegedStepT(ctx, cmds[1], manual, aptBaseTimeout)
 	if err != nil {
 		if _, ok := err.(*exec.PrivilegeError); ok {
@@ -1074,6 +1084,17 @@ func (p *PackageInstaller) RepairDpkg(ctx context.Context, manual string) error 
 		return fmt.Errorf("apt-get install --fix-broken: %w%s", err, aptFailureDetail(res))
 	}
 	return nil
+}
+
+// printRepairCommand announces one repair command immediately before
+// it runs, spelled the way it will execute: bare as root, under the
+// run's sudo prefix otherwise.
+func (p *PackageInstaller) printRepairCommand(cmd string) {
+	if p.root() {
+		p.printf("aes: running repair command: %s\n", cmd)
+		return
+	}
+	p.printf("aes: running repair command: %s%s\n", p.sudoPrefix(), cmd)
 }
 
 // runApt executes an apt install command and classifies its failure.
