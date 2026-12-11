@@ -84,10 +84,16 @@ type Tool struct {
 	// from carrying ceremony. Non-empty is what a multi-platform proof needs,
 	// and it is checked against the host before the tool is resolved, so an
 	// unproven host skips rather than silently installing.
-	TestedOn     []string `yaml:"tested_on,omitempty"`
-	Tags         []string `yaml:"tags,omitempty"`
-	Provides     []string `yaml:"provides,omitempty"`
-	Dependencies []string `yaml:"dependencies,omitempty"`
+	TestedOn []string `yaml:"tested_on,omitempty"`
+	Tags     []string `yaml:"tags,omitempty"`
+	// Provides lists the binaries this tool puts on the machine. The
+	// primary binary is verify.command; every other entry is a
+	// companion — a binary the primary may shell out to at runtime.
+	// An entry may declare its own version probe (see Provide), and a
+	// companion with a declared probe is verified by running it, not
+	// by presence alone.
+	Provides     []Provide `yaml:"provides,omitempty"`
+	Dependencies []string  `yaml:"dependencies,omitempty"`
 	// Aliases are the shell shortcuts this tool installs alongside its
 	// binary, declared as the FULL command — never a name alone.
 	//
@@ -132,6 +138,99 @@ type Tool struct {
 	Settings []Setting         `yaml:"settings,omitempty"`
 	Verify   *Verify           `yaml:"verify,omitempty"`
 	Install  map[string]Target `yaml:"install"`
+}
+
+// Provide is one binary a tool puts on the machine, with an optional
+// version probe of its own.
+//
+// The probe exists because presence is not proof for a companion binary.
+// The primary binary is probed through verify.version, but a companion
+// the primary shells out to at runtime was only checked for existence —
+// so a companion shadowed by a same-named impostor, or a broken copy
+// left by another installer, verified clean and failed the first time
+// the user ran the tool (issue #43). Declaring a probe per companion
+// makes the verifier run it under the same rules as the primary probe,
+// including the PATH-shadowing walk.
+//
+// In YAML an entry is either a bare name (presence-only, the historical
+// shape) or a mapping:
+//
+//	provides:
+//	  - rustc
+//	  - name: cargo
+//	    version:
+//	      command: cargo --version
+//
+// A companion with no declared probe stays presence-only, and the
+// verifier reports it as such rather than implying a check that never
+// ran. A probe is only declared when the binary has a version command
+// that prints a version and exits 0 — the same bar verify.version
+// probes must clear.
+type Provide struct {
+	Name string `yaml:"name"`
+	// Version is the companion's own version probe, or nil for a
+	// presence-only companion.
+	Version *VersionCheck `yaml:"version,omitempty"`
+}
+
+// UnmarshalYAML accepts the bare-name scalar and the mapping form. The
+// mapping form rejects unknown keys by hand: Node.Decode does not carry
+// the decoder's KnownFields strictness, and a typo'd key in a probe
+// declaration must fail loudly like every other manifest field.
+func (p *Provide) UnmarshalYAML(node *yaml.Node) error {
+	switch node.Kind {
+	case yaml.ScalarNode:
+		var s string
+		if err := node.Decode(&s); err != nil {
+			return err
+		}
+		p.Name = s
+		return nil
+	case yaml.MappingNode:
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			key := node.Content[i].Value
+			val := node.Content[i+1]
+			switch key {
+			case "name":
+				if err := val.Decode(&p.Name); err != nil {
+					return err
+				}
+			case "version":
+				var vc VersionCheck
+				if err := val.Decode(&vc); err != nil {
+					return err
+				}
+				p.Version = &vc
+			default:
+				return fmt.Errorf("provides entry: field %q not found in type manifest.Provide", key)
+			}
+		}
+		return nil
+	default:
+		return fmt.Errorf("provides entry must be a binary name or a mapping with name and version")
+	}
+}
+
+// MarshalYAML serialises back to the shape a human would write: a bare
+// name when no probe is declared, the mapping when one is.
+func (p Provide) MarshalYAML() (any, error) {
+	if p.Version == nil {
+		return p.Name, nil
+	}
+	type provideAlias Provide
+	return provideAlias(p), nil
+}
+
+// ProvideNames returns the declared binary names in manifest order, for
+// callers that only need presence (alias checks, primary-name
+// fallbacks). Callers that verify must read the entries themselves —
+// the names alone do not carry the probes.
+func (t *Tool) ProvideNames() []string {
+	out := make([]string, 0, len(t.Provides))
+	for _, p := range t.Provides {
+		out = append(out, p.Name)
+	}
+	return out
 }
 
 // Setting is one merge rule: a path relative to the user's home, and the
@@ -621,6 +720,82 @@ func (t *Tool) validateDependencies() error {
 	return nil
 }
 
+// validateFloor checks every declared floor, not just the one that
+// happens to match this machine. A floor that is malformed on a platform
+// AES does not install on is a floor that will fail the day someone adds
+// one. The platform set is checked too: a key that is not a GOOS AES
+// installs on is a typo that would otherwise be read as a floor for a
+// platform nobody can reach.
+func validateFloor(where string, f Floor) error {
+	for _, osName := range sortedKeys(f.ByOS) {
+		if !contains(supportedGOOS, osName) {
+			return fmt.Errorf("%s.min: %q is not a supported platform (valid: %s)",
+				where, osName, strings.Join(supportedGOOS, ", "))
+		}
+		floor := f.ByOS[osName]
+		if floor == "" {
+			continue
+		}
+		if !minRe.MatchString(floor) {
+			return fmt.Errorf("%s.min[%s] %q must be dotted integers with an optional leading v",
+				where, osName, floor)
+		}
+	}
+	if f.Default != "" && !minRe.MatchString(f.Default) {
+		return fmt.Errorf("%s.min %q must be dotted integers with an optional leading v", where, f.Default)
+	}
+	return nil
+}
+
+// validateVersionCheck enforces that a version floor is only ever
+// attached to a command that produces one, and that the floors parse.
+func validateVersionCheck(where string, vc *VersionCheck) error {
+	if vc.Min.FloorFor("") != "" && strings.TrimSpace(vc.Command) == "" {
+		return fmt.Errorf("%s.min requires %s.command: nothing would produce a version to compare", where, where)
+	}
+	return validateFloor(where, vc.Min)
+}
+
+// validateProvides enforces that each declared binary is a bare command
+// name declared once, and that a companion's probe actually probes that
+// companion.
+//
+// The first-token rule is what makes a companion probe mean anything:
+// the verifier selects the binary under test by putting the candidate's
+// directory first on the probe PATH, so a probe command that names a
+// different binary would report on a stranger. Every primary probe in
+// the catalog already has the `<bin> <args>` shape; companions are held
+// to it at load time rather than by convention.
+func (t *Tool) validateProvides() error {
+	seen := make(map[string]bool, len(t.Provides))
+	for _, p := range t.Provides {
+		if !aliasNameRe.MatchString(p.Name) {
+			return fmt.Errorf("provides: %q is not a valid command name (letters, digits, dash, underscore, dot)", p.Name)
+		}
+		if seen[p.Name] {
+			return fmt.Errorf("provides: %q is listed more than once", p.Name)
+		}
+		seen[p.Name] = true
+		if p.Version == nil {
+			continue
+		}
+		where := fmt.Sprintf("provides[%s].version", p.Name)
+		if t.Verify != nil && p.Name == strings.TrimSpace(t.Verify.Command) {
+			return fmt.Errorf("%s: %q is verify.command; declare its probe under verify.version, not twice", where, p.Name)
+		}
+		if strings.TrimSpace(p.Version.Command) == "" {
+			return fmt.Errorf("%s requires a command: a declared probe with nothing to run checks nothing", where)
+		}
+		if first := strings.Fields(p.Version.Command)[0]; first != p.Name {
+			return fmt.Errorf("%s.command %q must start with %q: the probe is run against the binary it names", where, p.Version.Command, p.Name)
+		}
+		if err := validateVersionCheck(where, p.Version); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // validateVerify enforces that something is actually checked, and that a
 // version floor is only ever attached to a command that produces one.
 func (t *Tool) validateVerify() error {
@@ -632,32 +807,12 @@ func (t *Tool) validateVerify() error {
 		if strings.TrimSpace(v.Command) == "" {
 			return fmt.Errorf("verify.version requires verify.command: a version check needs a presence check to compare against")
 		}
-		if v.Version.Min.FloorFor("") != "" && strings.TrimSpace(v.Version.Command) == "" {
-			return fmt.Errorf("verify.version.min requires verify.version.command: nothing would produce a version to compare")
+		if err := validateVersionCheck("verify.version", v.Version); err != nil {
+			return err
 		}
-		// Every declared floor is validated, not just the one that happens to
-		// match this machine. A floor that is malformed on a platform AES does
-		// not install on is a floor that will fail the day someone adds one.
-		// The platform set is checked too: a key that is not a GOOS AES
-		// installs on is a typo that would otherwise be read as a floor for a
-		// platform nobody can reach.
-		for _, where := range sortedKeys(v.Version.Min.ByOS) {
-			if !contains(supportedGOOS, where) {
-				return fmt.Errorf("verify.version.min: %q is not a supported platform (valid: %s)",
-					where, strings.Join(supportedGOOS, ", "))
-			}
-			floor := v.Version.Min.ByOS[where]
-			if floor == "" {
-				continue
-			}
-			if !minRe.MatchString(floor) {
-				return fmt.Errorf("verify.version.min[%s] %q must be dotted integers with an optional leading v",
-					where, floor)
-			}
-		}
-		if v.Version.Min.Default != "" && !minRe.MatchString(v.Version.Min.Default) {
-			return fmt.Errorf("verify.version.min %q must be dotted integers with an optional leading v", v.Version.Min.Default)
-		}
+	}
+	if err := t.validateProvides(); err != nil {
+		return err
 	}
 	// A tool has to be checkable by something. verify: null is valid on its
 	// own — presence is checked through Provides — but only if Provides is

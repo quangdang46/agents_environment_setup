@@ -1843,7 +1843,7 @@ func installNameOf(tool *manifest.Tool) string {
 		return tool.Verify.Command
 	}
 	if len(tool.Provides) > 0 {
-		return tool.Provides[0]
+		return tool.Provides[0].Name
 	}
 	return tool.Name
 }

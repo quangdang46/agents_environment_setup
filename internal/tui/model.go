@@ -229,7 +229,7 @@ func matches(t *manifest.Tool, needle string) bool {
 		}
 	}
 	for _, p := range t.Provides {
-		if strings.Contains(strings.ToLower(p), needle) {
+		if strings.Contains(strings.ToLower(p.Name), needle) {
 			return true
 		}
 	}
