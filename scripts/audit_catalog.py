@@ -4,8 +4,9 @@
 Why this exists, in the shape it actually happened.
 
 A manifest's `sha256:` is the one thing standing between a user and whatever
-bytes the release URL serves today. Eight of the 198 coordinates in this catalog
-were wrong on 2026-09-30 — across beads, dcg, sbh and uv — and every one of them
+bytes the release URL serves today. Eight coordinates (of 198 at the time; the
+catalog has changed since and the count this script prints is computed, never
+hardcoded) were wrong on 2026-09-30 — across beads, dcg, sbh and uv — and every one of them
 would have failed at install time with a checksum mismatch, on a machine that
 had done nothing wrong. Three of the four tools were `tested: true`.
 
@@ -34,8 +35,19 @@ so it is usable as a gate and not only as a thing to read.
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+
+
+class AuditApiError(Exception):
+    """The GitHub API call itself failed (auth, rate limit, network).
+
+    Distinct from a coordinate being wrong: an API failure means the
+    audit measured nothing, and reporting it as 155 mismatches — the
+    old behavior when `gh` was unauthenticated — teaches the reader
+    to ignore the checker exactly when it matters.
+    """
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools")
 
@@ -115,14 +127,48 @@ def unpinned():
     return found
 
 
+def gh_ready():
+    """None when `gh api` can be trusted to answer, else the reason not."""
+    if shutil.which("gh") is None:
+        return "`gh` is not on PATH"
+    out = subprocess.run(["gh", "auth", "status"],
+                         capture_output=True, text=True)
+    if out.returncode != 0 and not (os.environ.get("GH_TOKEN")
+                                    or os.environ.get("GITHUB_TOKEN")):
+        return ("`gh` is not authenticated (run `gh auth login`, or set "
+                "GH_TOKEN); without auth every lookup fails and the audit "
+                "would report the whole catalog as missing")
+    return None
+
+
 def release_assets(repo, tag, cache):
+    """{asset: digest} for a release, None when the tag does not exist.
+
+    Raises AuditApiError for every other failure — auth, rate limit,
+    network, malformed JSON — so the caller can abort instead of
+    counting an environment problem as catalog damage.
+    """
     key = (repo, tag)
     if key not in cache:
         out = subprocess.run(
             ["gh", "api", f"repos/{repo}/releases/tags/{tag}"],
             capture_output=True, text=True,
-        ).stdout
-        cache[key] = json.loads(out) if out.strip() else None
+        )
+        if out.returncode != 0:
+            err = (out.stderr or out.stdout or "").strip()
+            if "HTTP 404" in err or "Not Found" in err:
+                cache[key] = None
+            else:
+                raise AuditApiError(
+                    f"gh api repos/{repo}/releases/tags/{tag} failed: "
+                    f"{err.splitlines()[-1] if err else 'exit ' + str(out.returncode)}")
+        else:
+            try:
+                cache[key] = json.loads(out.stdout)
+            except ValueError as e:
+                raise AuditApiError(
+                    f"gh api repos/{repo}/releases/tags/{tag} returned "
+                    f"unparseable output: {e}") from e
     rel = cache[key]
     if rel is None:
         return None
@@ -131,12 +177,22 @@ def release_assets(repo, tag, cache):
 
 def main():
     quiet = "--quiet" in sys.argv
+    not_ready = gh_ready()
+    if not_ready:
+        print(f"audit aborted: {not_ready}", file=sys.stderr)
+        return 2
     cache = {}
     rows = list(coordinates())
     bad = 0
 
     for tool, os_name, arch, repo, tag, asset, declared in rows:
-        digests = release_assets(repo, tag, cache)
+        try:
+            digests = release_assets(repo, tag, cache)
+        except AuditApiError as e:
+            print(f"API-ERROR     {e}", file=sys.stderr)
+            print("audit aborted: the catalog was not measured; "
+                  "fix the API failure and re-run", file=sys.stderr)
+            return 2
         if digests is None:
             if not quiet:
                 print(f"TAG-MISSING   {tool:34s} {os_name}/{arch}  {repo}@{tag}")
