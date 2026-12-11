@@ -138,8 +138,16 @@ func batchCommands(batch *privilegeBatch) []string {
 		}
 	}
 	needsUpdate := len(batch.works) > 0
+	// Works sharing one apt source carry the same install pair; the
+	// printed plan names each physical write once (retest B-1). The
+	// per-tool legacy cleanups differ and all stay.
+	seenSource := map[string]bool{}
 	for _, w := range batch.works {
 		for _, c := range w.SourceCommands {
+			if seenSource[c] {
+				continue
+			}
+			seenSource[c] = true
 			out = append(out, "sudo "+c)
 		}
 	}

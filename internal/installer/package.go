@@ -194,16 +194,26 @@ type PackageInstaller struct {
 	// refreshes of the same index buy nothing and cost a minute.
 	aptUpdated bool
 
-	// sourcesDone records tools whose declared apt source has already
-	// been installed by the batch preamble, so installApt does not
-	// prepare it a second time.
+	// sourcesDone records apt-source identities whose shared source has
+	// already been installed by the batch preamble, so installApt does
+	// not install the same physical source a second time. It is keyed
+	// by source identity, not by tool: node and npm declare the same
+	// repository, and the repository exists once or not at all.
 	sourcesDone map[string]bool
 
 	// prepared holds apt-source files fetched and verified ahead of the
 	// privilege decision, waiting for their privileged install commands
-	// to run. Fetching and verifying need no elevation; only the final
-	// `install` into system paths does.
+	// to run, keyed by source identity. Fetching and verifying need no
+	// elevation; only the final `install` into system paths does.
 	prepared map[string]*preparedAptSource
+
+	// sourceRepos records which source identity each repository line
+	// (URL + suite) was first declared with, and by which tool. The
+	// same repository declared again with a different keyring is a
+	// contradiction apt rejects at update time; refusing it while the
+	// plan is computed keeps one bad declaration from failing every
+	// apt tool in the run.
+	sourceRepos map[string]aptSourceRepoOwner
 }
 
 // mode resolves the effective privilege mode from Mode and the legacy
@@ -623,12 +633,18 @@ func (p *PackageInstaller) installApt(ctx context.Context, a Action) error {
 		return err
 	}
 	base, owners := work.InstallCommand, work.owners
-	var sourceCmds []string
-	if !p.sourcesDone[a.Tool] {
-		sourceCmds = work.SourceCommands
-		if len(sourceCmds) > 0 {
-			defer p.discardPrepared(a.Tool)
+	// The shared source is installed once per identity. When the batch
+	// preamble already installed it, this tool's remaining source work
+	// is only removing its own legacy per-tool files; the install pair
+	// must not run again.
+	sourceCmds := work.SourceCommands
+	if work.SourceID != "" && p.sourcesDone[work.SourceID] {
+		sourceCmds = nil
+		if work.legacyCleanup != "" {
+			sourceCmds = []string{work.legacyCleanup}
 		}
+	} else if work.SourceID != "" {
+		defer p.discardPrepared(work.SourceID)
 	}
 
 	// A repair has to put the file back before dpkg is allowed to touch it.
@@ -655,7 +671,11 @@ func (p *PackageInstaller) installApt(ctx context.Context, a Action) error {
 	// refresh they require, then the install. A PrivilegeError that named
 	// only the install would send the user into an exit-5 loop, because
 	// running it changes nothing about the missing repository.
-	manual := manualAptCommand(sourceCmds, base)
+	// The manual remedy always names the full source sequence, even
+	// when this run only needs the legacy cleanup: a human running it
+	// by hand starts from whatever state the machine is in, not from
+	// this run's preamble.
+	manual := manualAptCommand(work.SourceCommands, base)
 
 	// Already root: no escalation question arises. Containers and CI images
 	// land here, and it is why `aes test` needs no password.
@@ -665,7 +685,7 @@ func (p *PackageInstaller) installApt(ctx context.Context, a Action) error {
 	// would have it claim an Authorization it never earned, and the gate would
 	// stop meaning anything the first time it was passed something true.
 	if p.root() {
-		if err := p.runSourceCommands(ctx, a.Tool, sourceCmds, manual); err != nil {
+		if err := p.runSourceCommands(ctx, work, sourceCmds, manual); err != nil {
 			return err
 		}
 		if err := p.EnsureAptUpdate(ctx, manual); err != nil {
@@ -708,7 +728,7 @@ func (p *PackageInstaller) installApt(ctx context.Context, a Action) error {
 		if p.Preauthorized {
 			p.printf("aes: running privileged command: sudo %s\n", base)
 		}
-		if err := p.runSourceCommands(ctx, a.Tool, sourceCmds, manual); err != nil {
+		if err := p.runSourceCommands(ctx, work, sourceCmds, manual); err != nil {
 			return p.printManualOnPrivilege(a.Tool, manual, err)
 		}
 		if err := p.EnsureAptUpdate(ctx, manual); err != nil {
@@ -730,7 +750,7 @@ func (p *PackageInstaller) installApt(ctx context.Context, a Action) error {
 		}
 		return err
 	}
-	if err := p.runSourceCommands(ctx, a.Tool, sourceCmds, manual); err != nil {
+	if err := p.runSourceCommands(ctx, work, sourceCmds, manual); err != nil {
 		return err
 	}
 	if err := p.EnsureAptUpdate(ctx, manual); err != nil {
@@ -930,26 +950,31 @@ func (p *PackageInstaller) runPrivilegedStepT(ctx context.Context, cmd, manual s
 	return res, err
 }
 
-// runSourceCommands executes a tool's prepared apt-source writes and
-// marks the source installed. The writes are privileged steps like any
-// other: they run only here, after the privilege decision, never while
-// the source is merely being prepared.
-func (p *PackageInstaller) runSourceCommands(ctx context.Context, tool string, cmds []string, manual string) error {
+// runSourceCommands executes one work's apt-source commands and marks
+// the shared source installed when the install pair actually ran. The
+// writes are privileged steps like any other: they run only here,
+// after the privilege decision, never while the source is merely
+// being prepared.
+func (p *PackageInstaller) runSourceCommands(ctx context.Context, work AptWork, cmds []string, manual string) error {
+	installed := false
 	for _, cmd := range cmds {
 		res, err := p.runPrivilegedStep(ctx, cmd, manual)
 		if err != nil {
 			if _, ok := err.(*exec.PrivilegeError); ok {
 				return err
 			}
-			return fmt.Errorf("install %s: add apt source: %w%s", tool, err, aptFailureDetail(res))
+			return fmt.Errorf("install %s: add apt source: %w%s", work.Tool, err, aptFailureDetail(res))
+		}
+		if work.keyringDst != "" && strings.HasSuffix(cmd, " "+work.keyringDst) {
+			installed = true
 		}
 	}
-	if len(cmds) > 0 {
+	if installed && work.SourceID != "" {
 		if p.sourcesDone == nil {
 			p.sourcesDone = map[string]bool{}
 		}
-		p.sourcesDone[tool] = true
-		p.discardPrepared(tool)
+		p.sourcesDone[work.SourceID] = true
+		p.discardPrepared(work.SourceID)
 	}
 	return nil
 }
@@ -1596,8 +1621,18 @@ func dearmorKeyring(path string) ([]byte, error) {
 // every privileged command of the run before the first one executes.
 type AptWork struct {
 	Tool string
-	// SourceCommands install the declared apt source: the keyring and
-	// the sources list, into their system paths.
+	// SourceID identifies the physical apt source this work declares:
+	// one repository (URL + suite) with one keyring. Two tools
+	// declaring the same source share an ID, and the source is
+	// installed once under destinations derived from the ID — never
+	// once per tool under tool-named files, which is how apt came to
+	// refuse the whole sources set over conflicting Signed-By values
+	// (retest B-1). Empty when the tool declares no source.
+	SourceID string
+	// SourceCommands install the declared apt source: the legacy
+	// cleanup, the keyring and the sources list, into their system
+	// paths. Works sharing a SourceID carry the same install pair;
+	// execution dedupes it.
 	SourceCommands []string
 	// InstallCommand is the apt install itself.
 	InstallCommand string
@@ -1612,6 +1647,14 @@ type AptWork struct {
 	// that executes it share one budget. Zero (a hand-built
 	// AptWork in a test) falls back to the base apt timeout.
 	installTimeout time.Duration
+	// legacyCleanup removes this tool's per-tool source files from
+	// the pre-dedupe naming, so a machine that ran the broken
+	// version converges instead of keeping a conflicting list.
+	legacyCleanup string
+	// keyringDst and sourcesDst are the shared destinations, kept so
+	// execution can tell the install pair from the cleanup.
+	keyringDst string
+	sourcesDst string
 }
 
 // timeout is the deadline for this work's install command.
@@ -1620,6 +1663,44 @@ func (w AptWork) timeout() time.Duration {
 		return w.installTimeout
 	}
 	return aptBaseTimeout
+}
+
+// aptSourceRepoOwner records the first declaration of a repository.
+type aptSourceRepoOwner struct {
+	id   string
+	tool string
+}
+
+// aptSourceIdentity derives the identity of a declared apt source and
+// the repository key it belongs to. The identity covers the
+// repository line (URL + suite + components, whitespace-normalized),
+// the keyring location and the pinned keyring digest: two
+// declarations with the same identity are the same physical source,
+// and two with the same repository key but different identities are a
+// contradiction.
+func aptSourceIdentity(src *manifest.AptSource) (id, repoKey string) {
+	repoKey = strings.Join(strings.Fields(src.URL), " ")
+	material := repoKey + "\n" + strings.TrimSpace(src.KeyringURL) + "\n" +
+		strings.ToLower(strings.TrimSpace(src.KeyringSHA256))
+	sum := sha256.Sum256([]byte(material))
+	return hex.EncodeToString(sum[:16]), repoKey
+}
+
+// aptSourceDestinations returns the shared system paths for a source
+// identity: one keyring and one list, named for the source rather
+// than for whichever tool happened to declare it first.
+func aptSourceDestinations(keyringsDir, id string) (keyringDst, sourcesDst string) {
+	return filepath.Join(keyringsDir, "aes-apt-source-"+id+".gpg"),
+		"/etc/apt/sources.list.d/aes-apt-source-" + id + ".list"
+}
+
+// legacyAptSourceCleanup is the command removing a tool's per-tool
+// source files from the pre-dedupe naming. The list goes first in
+// the same rm invocation's argument order is irrelevant — both files
+// disappear before the index refresh runs.
+func legacyAptSourceCleanup(keyringsDir, tool string) string {
+	return "rm -f -- /etc/apt/sources.list.d/" + tool + ".list " +
+		filepath.Join(keyringsDir, tool+"-archive-keyring.gpg")
 }
 
 // Commands returns every privileged command of this work in execution
@@ -1639,6 +1720,7 @@ func (w AptWork) Commands() []string {
 // privileged install commands to run. The files live in a temp
 // directory: nothing has touched a system path yet.
 type preparedAptSource struct {
+	id          string // source identity this preparation belongs to
 	keyringFile string // dearmored keyring bytes, ready to install
 	sourcesFile string // the sources.list line, ready to install
 	keyringDst  string
@@ -1666,11 +1748,30 @@ func (p *PackageInstaller) AptWorkFor(ctx context.Context, a Action) (AptWork, e
 		return work, fmt.Errorf("aes: %s declares apt_source.keyring_sha256 %q, which is not 64 hex characters",
 			a.Tool, src.KeyringSHA256)
 	}
-	prep, err := p.prepareAptSourceFiles(ctx, a)
+	id, repoKey := aptSourceIdentity(src)
+	if p.sourceRepos == nil {
+		p.sourceRepos = map[string]aptSourceRepoOwner{}
+	}
+	if owner, seen := p.sourceRepos[repoKey]; seen && owner.id != id {
+		return work, fmt.Errorf("aes: %s declares a conflicting apt source for %q: "+
+			"%s already declared the same repository with a different keyring, "+
+			"and apt refuses a repository signed by two different keys",
+			a.Tool, repoKey, owner.tool)
+	}
+	p.sourceRepos[repoKey] = aptSourceRepoOwner{id: id, tool: a.Tool}
+	prep, err := p.prepareAptSourceFiles(ctx, a, id)
 	if err != nil {
 		return work, err
 	}
+	dir := p.KeyringsDir
+	if dir == "" {
+		dir = defaultKeyringsDir
+	}
+	work.SourceID = id
+	work.keyringDst, work.sourcesDst = prep.keyringDst, prep.sourcesDst
+	work.legacyCleanup = legacyAptSourceCleanup(dir, a.Tool)
 	work.SourceCommands = []string{
+		work.legacyCleanup,
 		"install -D -m 644 " + prep.keyringFile + " " + prep.keyringDst,
 		"install -D -m 644 " + prep.sourcesFile + " " + prep.sourcesDst,
 	}
@@ -1694,9 +1795,15 @@ func (p *PackageInstaller) AptWorkPreview(ctx context.Context, a Action) AptWork
 	if dir == "" {
 		dir = defaultKeyringsDir
 	}
+	id, _ := aptSourceIdentity(src)
+	keyringDst, sourcesDst := aptSourceDestinations(dir, id)
+	work.SourceID = id
+	work.keyringDst, work.sourcesDst = keyringDst, sourcesDst
+	work.legacyCleanup = legacyAptSourceCleanup(dir, a.Tool)
 	work.SourceCommands = []string{
-		"install -D -m 644 <fetched-keyring> " + filepath.Join(dir, a.Tool+"-archive-keyring.gpg"),
-		"install -D -m 644 <fetched-source> /etc/apt/sources.list.d/" + a.Tool + ".list",
+		work.legacyCleanup,
+		"install -D -m 644 <fetched-keyring> " + keyringDst,
+		"install -D -m 644 <fetched-source> " + sourcesDst,
 	}
 	return work
 }
@@ -1712,8 +1819,8 @@ func (p *PackageInstaller) AptWorkPreview(ctx context.Context, a Action) AptWork
 // repository at all, so an unverified one is not a lesser risk than an
 // unverified binary — it is the thing that decides which binaries are
 // acceptable.
-func (p *PackageInstaller) prepareAptSourceFiles(ctx context.Context, a Action) (*preparedAptSource, error) {
-	if prep, ok := p.prepared[a.Tool]; ok {
+func (p *PackageInstaller) prepareAptSourceFiles(ctx context.Context, a Action, id string) (*preparedAptSource, error) {
+	if prep, ok := p.prepared[id]; ok {
 		return prep, nil
 	}
 	src := a.Target.AptSource
@@ -1721,9 +1828,10 @@ func (p *PackageInstaller) prepareAptSourceFiles(ctx context.Context, a Action) 
 	if dir == "" {
 		dir = defaultKeyringsDir
 	}
-	keyringDst := filepath.Join(dir, a.Tool+"-archive-keyring.gpg")
-	sourcesDst := "/etc/apt/sources.list.d/" + a.Tool + ".list"
-	if !shellSafePath.MatchString(keyringDst) || !shellSafePath.MatchString(sourcesDst) {
+	keyringDst, sourcesDst := aptSourceDestinations(dir, id)
+	if !shellSafePath.MatchString(keyringDst) || !shellSafePath.MatchString(sourcesDst) ||
+		!shellSafePath.MatchString(filepath.Join(dir, a.Tool+"-archive-keyring.gpg")) ||
+		!shellSafePath.MatchString("/etc/apt/sources.list.d/"+a.Tool+".list") {
 		return nil, fmt.Errorf("aes: %s: apt source destination is not shell-safe", a.Tool)
 	}
 
@@ -1782,6 +1890,7 @@ func (p *PackageInstaller) prepareAptSourceFiles(ctx context.Context, a Action) 
 	}
 
 	prep := &preparedAptSource{
+		id:          id,
 		keyringFile: keyringFile,
 		sourcesFile: sourcesFile,
 		keyringDst:  keyringDst,
@@ -1791,15 +1900,15 @@ func (p *PackageInstaller) prepareAptSourceFiles(ctx context.Context, a Action) 
 	if p.prepared == nil {
 		p.prepared = map[string]*preparedAptSource{}
 	}
-	p.prepared[a.Tool] = prep
+	p.prepared[id] = prep
 	return prep, nil
 }
 
-// discardPrepared removes a tool's prepared apt-source files.
-func (p *PackageInstaller) discardPrepared(tool string) {
-	if prep, ok := p.prepared[tool]; ok {
+// discardPrepared removes a source identity's prepared apt-source files.
+func (p *PackageInstaller) discardPrepared(id string) {
+	if prep, ok := p.prepared[id]; ok {
 		prep.cleanup()
-		delete(p.prepared, tool)
+		delete(p.prepared, id)
 	}
 }
 
@@ -1826,12 +1935,36 @@ func (p *PackageInstaller) RunAptPreamble(ctx context.Context, works []AptWork, 
 			return err
 		}
 	}
+	executed := map[string]bool{}
 	for _, w := range works {
-		if len(w.SourceCommands) == 0 || p.sourcesDone[w.Tool] {
+		if len(w.SourceCommands) == 0 {
 			continue
 		}
-		if err := p.runSourceCommands(ctx, w.Tool, w.SourceCommands, manual); err != nil {
+		// Works sharing a source identity carry the same install
+		// pair; it runs once. The per-tool legacy cleanup differs
+		// and still runs for every tool, so files left by the old
+		// per-tool naming are removed before the index refresh.
+		cmds := w.SourceCommands
+		if w.SourceID != "" && p.sourcesDone[w.SourceID] {
+			cmds = nil
+			if w.legacyCleanup != "" {
+				cmds = []string{w.legacyCleanup}
+			}
+		}
+		var pending []string
+		for _, cmd := range cmds {
+			if !executed[cmd] {
+				pending = append(pending, cmd)
+			}
+		}
+		if len(pending) == 0 {
+			continue
+		}
+		if err := p.runSourceCommands(ctx, w, pending, manual); err != nil {
 			return err
+		}
+		for _, cmd := range pending {
+			executed[cmd] = true
 		}
 	}
 	return p.EnsureAptUpdate(ctx, manual)

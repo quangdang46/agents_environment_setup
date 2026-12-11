@@ -74,7 +74,7 @@ func TestAptSourceSudoRefusalIsAPrivilegeErrorWithTheFullManualCommand(t *testin
 		t.Error("the PrivilegeError does not carry NonInteractive, so the CLI would " +
 			"prompt under --non-interactive — the hang that flag exists to prevent")
 	}
-	for _, want := range []string{"install -D -m 644", "vault-archive-keyring.gpg", "sources.list.d/vault.list", "update", "install -y vault"} {
+	for _, want := range []string{"install -D -m 644", "aes-apt-source-", ".gpg", "sources.list.d/aes-apt-source-", ".list", "update", "install -y vault"} {
 		if !strings.Contains(pe.Command, want) {
 			t.Errorf("PrivilegeError.Command = %q, want it to contain %q: the remedy must be the whole sequence, not only the install", pe.Command, want)
 		}
@@ -123,8 +123,8 @@ func TestAptSourceInstallsThroughPrivilegedCommandsInOrder(t *testing.T) {
 		t.Fatalf("Install: %v", err)
 	}
 	joined := strings.Join(rec.privileged, "\n")
-	keyringAt := strings.Index(joined, "vault-archive-keyring.gpg")
-	sourcesAt := strings.Index(joined, "sources.list.d/vault.list")
+	keyringAt := strings.Index(joined, "aes-apt-source-")
+	sourcesAt := strings.Index(joined, "sources.list.d/aes-apt-source-")
 	updateAt := strings.Index(joined, " update")
 	installAt := strings.Index(joined, "install -y vault")
 	if keyringAt < 0 || sourcesAt < 0 || updateAt < 0 || installAt < 0 {
@@ -289,5 +289,150 @@ func TestArmoredKeyringWithoutGpgIsAnError(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "gnupg") {
 		t.Errorf("error = %v, want it to name the package that provides the converter", err)
+	}
+}
+
+// Two tools declaring the same repository (node + npm both declare
+// NodeSource) must produce ONE physical apt source. Naming the keyring
+// and list after the tool made apt refuse the whole sources set with
+// "Conflicting values set for option Signed-By", which failed every
+// apt tool in the run — measured on a clean machine, retest B-1.
+func TestDuplicateAptSourcesShareOnePhysicalSource(t *testing.T) {
+	t.Parallel()
+
+	keyringBytes := append([]byte{0x99}, []byte("fake-binary-keyring")...)
+	hits := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		_, _ = w.Write(keyringBytes)
+	}))
+	t.Cleanup(srv.Close)
+	sum := sha256.Sum256(keyringBytes)
+
+	rec := &recorder{}
+	unpriv, priv := rec.installers()
+	p := &PackageInstaller{
+		RunUnprivileged: unpriv,
+		RunPrivileged:   priv,
+		IsRoot:          func() bool { return false },
+		Preauthorized:   true,
+		KeyringsDir:     t.TempDir(),
+		Out:             io.Discard,
+	}
+
+	source := &manifest.AptSource{
+		URL:           "https://deb.nodesource.com/node_22.x nodistro main",
+		KeyringURL:    srv.URL + "/gpg",
+		KeyringSHA256: hex.EncodeToString(sum[:]),
+	}
+	node := pkgAction(manifest.ManagerApt, "nodejs")
+	node.Tool = "node"
+	node.Target.AptSource = source
+	npm := pkgAction(manifest.ManagerApt, "nodejs")
+	npm.Tool = "npm"
+	npm.Target.AptSource = source
+
+	nodeWork, err := p.AptWorkFor(context.Background(), node)
+	if err != nil {
+		t.Fatalf("AptWorkFor node: %v", err)
+	}
+	npmWork, err := p.AptWorkFor(context.Background(), npm)
+	if err != nil {
+		t.Fatalf("AptWorkFor npm: %v", err)
+	}
+	if nodeWork.SourceID == "" || nodeWork.SourceID != npmWork.SourceID {
+		t.Errorf("SourceIDs = %q / %q, want one shared identity", nodeWork.SourceID, npmWork.SourceID)
+	}
+	if hits != 1 {
+		t.Errorf("keyring fetched %d times, want 1 (the shared source is prepared once)", hits)
+	}
+	// Both works name the same physical destinations.
+	for _, w := range []AptWork{nodeWork, npmWork} {
+		joined := strings.Join(w.SourceCommands, "\n")
+		if !strings.Contains(joined, "aes-apt-source-"+nodeWork.SourceID+".gpg") {
+			t.Errorf("%s source commands do not name the shared keyring:\n%s", w.Tool, joined)
+		}
+		if !strings.Contains(joined, "aes-apt-source-"+nodeWork.SourceID+".list") {
+			t.Errorf("%s source commands do not name the shared list:\n%s", w.Tool, joined)
+		}
+		if strings.Contains(joined, w.Tool+"-archive-keyring.gpg") && !strings.Contains(joined, "rm -f") {
+			t.Errorf("%s still installs a per-tool keyring:\n%s", w.Tool, joined)
+		}
+	}
+
+	if err := p.RunAptPreamble(context.Background(), []AptWork{nodeWork, npmWork}, false, "manual"); err != nil {
+		t.Fatalf("RunAptPreamble: %v", err)
+	}
+	keyringInstalls, listInstalls := 0, 0
+	for _, c := range rec.privileged {
+		if strings.Contains(c, "install -D -m 644") && strings.HasSuffix(c, ".gpg") {
+			keyringInstalls++
+		}
+		if strings.Contains(c, "install -D -m 644") && strings.HasSuffix(c, ".list") {
+			listInstalls++
+		}
+	}
+	if keyringInstalls != 1 || listInstalls != 1 {
+		t.Errorf("preamble installed keyring %d times and list %d times, want exactly 1 each: %v",
+			keyringInstalls, listInstalls, rec.privileged)
+	}
+	// Legacy per-tool files from the broken naming are removed for both
+	// tools, so a machine that already ran the broken version converges.
+	joined := strings.Join(rec.privileged, "\n")
+	for _, legacy := range []string{"node.list", "npm.list", "node-archive-keyring.gpg", "npm-archive-keyring.gpg"} {
+		if !strings.Contains(joined, "rm -f") || !strings.Contains(joined, legacy) {
+			t.Errorf("preamble does not remove legacy %s:\n%s", legacy, joined)
+		}
+	}
+}
+
+// The same repository declared with two different keyrings is a
+// contradiction apt would reject at update time. The installer must
+// refuse it while computing the plan, not write both and let apt fail
+// every tool in the run.
+func TestSameRepoDifferentKeyringIsRefused(t *testing.T) {
+	t.Parallel()
+
+	keyA := append([]byte{0x99}, []byte("key-a")...)
+	keyB := append([]byte{0x99}, []byte("key-b")...)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/b") {
+			_, _ = w.Write(keyB)
+			return
+		}
+		_, _ = w.Write(keyA)
+	}))
+	t.Cleanup(srv.Close)
+	sumA := sha256.Sum256(keyA)
+	sumB := sha256.Sum256(keyB)
+
+	rec := &recorder{}
+	unpriv, priv := rec.installers()
+	p := &PackageInstaller{
+		RunUnprivileged: unpriv,
+		RunPrivileged:   priv,
+		IsRoot:          func() bool { return false },
+		KeyringsDir:     t.TempDir(),
+		Out:             io.Discard,
+	}
+	mk := func(tool, path string, sum [32]byte) Action {
+		a := pkgAction(manifest.ManagerApt, "nodejs")
+		a.Tool = tool
+		a.Target.AptSource = &manifest.AptSource{
+			URL:           "https://deb.nodesource.com/node_22.x nodistro main",
+			KeyringURL:    srv.URL + path,
+			KeyringSHA256: hex.EncodeToString(sum[:]),
+		}
+		return a
+	}
+	if _, err := p.AptWorkFor(context.Background(), mk("node", "/a", sumA)); err != nil {
+		t.Fatalf("AptWorkFor node: %v", err)
+	}
+	_, err := p.AptWorkFor(context.Background(), mk("npm", "/b", sumB))
+	if err == nil {
+		t.Fatal("the same repository with a different keyring was accepted")
+	}
+	if !strings.Contains(err.Error(), "conflicting") {
+		t.Errorf("error = %v, want it to name the conflict", err)
 	}
 }

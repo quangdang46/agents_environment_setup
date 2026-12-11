@@ -716,3 +716,36 @@ func TestBatchCommandsPrintsTheFullDpkgRepairSequence(t *testing.T) {
 		t.Errorf("batchCommands = %v, want the whole repair sequence before the index refresh", cmds)
 	}
 }
+
+// The printed batch must not name the same physical apt source twice:
+// two tools sharing one repository produce one keyring write and one
+// list write in the plan the user approves (retest B-1).
+func TestBatchCommandsDedupeSharedAptSource(t *testing.T) {
+	t.Parallel()
+
+	shared := []string{
+		"rm -f -- /etc/apt/sources.list.d/node.list /usr/share/keyrings/node-archive-keyring.gpg",
+		"install -D -m 644 /tmp/k.gpg /usr/share/keyrings/aes-apt-source-x.gpg",
+		"install -D -m 644 /tmp/s.list /etc/apt/sources.list.d/aes-apt-source-x.list",
+	}
+	batch := &privilegeBatch{works: []installer.AptWork{
+		{Tool: "node", SourceID: "x", SourceCommands: shared, InstallCommand: "apt-get install -y nodejs"},
+		{Tool: "npm", SourceID: "x", SourceCommands: []string{
+			"rm -f -- /etc/apt/sources.list.d/npm.list /usr/share/keyrings/npm-archive-keyring.gpg",
+			shared[1], shared[2],
+		}, InstallCommand: "apt-get install -y nodejs"},
+	}}
+	cmds := batchCommands(batch)
+	keyrings, lists := 0, 0
+	for _, c := range cmds {
+		if strings.Contains(c, "aes-apt-source-x.gpg") {
+			keyrings++
+		}
+		if strings.Contains(c, "aes-apt-source-x.list") {
+			lists++
+		}
+	}
+	if keyrings != 1 || lists != 1 {
+		t.Errorf("batch names the shared keyring %d times and list %d times, want 1 each: %v", keyrings, lists, cmds)
+	}
+}
