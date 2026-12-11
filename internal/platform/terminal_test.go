@@ -46,16 +46,16 @@ func TestIsTerminalRejectsDevNullFilesAndPipes(t *testing.T) {
 }
 
 // A pty slave is a terminal: the ioctl must say so, or every
-// interactive flow breaks on real terminals too.
+// interactive flow breaks on real terminals too. The slave side
+// is the one under test because it is the side production asks
+// about (stdin, stdout, /dev/tty); the master side answers
+// differently on darwin, where TIOCGETA fails on /dev/ptmx, and
+// asserting on it tested the wrong end of the pair.
 func TestIsTerminalAcceptsPty(t *testing.T) {
 	t.Parallel()
 
-	master, err := os.OpenFile("/dev/ptmx", os.O_RDWR, 0)
-	if err != nil {
-		t.Skipf("no /dev/ptmx on this machine: %v", err)
-	}
-	defer master.Close()
-	if !IsTerminal(master) {
-		t.Error("IsTerminal(/dev/ptmx) = false, want true")
+	slave := openPtySlave(t)
+	if !IsTerminal(slave) {
+		t.Errorf("IsTerminal(pty slave %s) = false, want true", slave.Name())
 	}
 }
