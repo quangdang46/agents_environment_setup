@@ -242,6 +242,71 @@ func TestClassifyTransportErrors(t *testing.T) {
 	}
 }
 
+// HTTP/2 stream resets match none of the typed transport checks, so a CDN
+// resetting a stream mid-download read as fatal (M10). The spellings are
+// Go's own: http2.StreamError renders "http2: stream error: stream ID n;
+// INTERNAL_ERROR; received from peer", and a GOAWAY surfaces through the
+// http2 transport error text.
+func TestClassifyHTTP2StreamErrors(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"stream internal error", errors.New("http2: stream error: stream ID 1; INTERNAL_ERROR; received from peer"), true},
+		{"goaway", errors.New("http2: GOAWAY received"), true},
+		{"wrapped stream error", errors.New("Get \"https://example.com/a\": http2: stream error"), true},
+		{"stream error under a cancelled context stays fatal", context.Canceled, false},
+		{"checksum stays fatal", ErrChecksum, false},
+		{"unrelated text stays fatal", errors.New("boom"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got, _ := classifyDownloadErr(tc.err, 0); got != tc.want {
+				t.Errorf("classifyDownloadErr(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+	// A status error must not be rescued by the string match: 404 is fatal
+	// even though the classifier now reads error text.
+	if got, _ := classifyDownloadErr(&statusError{code: http.StatusNotFound, status: "404 Not Found"}, http.StatusNotFound); got {
+		t.Error("404 classified retryable after the http2 string match, want fatal")
+	}
+}
+
+// IsTransient feeds the CLI's deferred pass. It must recognise ecosystem
+// network failures and timeouts — the deferred pass is the retry a
+// timed-out install can use, even though Install does not retry one in
+// place — and still reject deterministic failures.
+func TestIsTransientCoversEcosystemAndTimeouts(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"npm network", errors.New("npm ERR! network socket hang up"), true},
+		{"npm etimedout", errors.New("npm ERR! code ETIMEDOUT"), true},
+		{"go spurious network", errors.New("spurious network error"), true},
+		{"cargo download", errors.New("failed to download `serde`"), true},
+		{"registry 503", errors.New("503 Service Unavailable"), true},
+		{"apt lock", errors.New("could not get lock /var/lib/dpkg/lock"), true},
+		{"exec timeout", errors.New("command timed out after 10m0s: npm install -g x"), true},
+		{"timed out", errors.New("i/o timeout"), true},
+		{"404 package", errors.New("npm ERR! 404 Not Found"), false},
+		{"compile error", errors.New("error[E0308]: mismatched types"), false},
+		{"nil", nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := IsTransient(tc.err); got != tc.want {
+				t.Errorf("IsTransient(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
 // 5xx and 429 say "retry"; 4xx say "the answer will not change".
 func TestClassifyStatusCodes(t *testing.T) {
 	t.Parallel()

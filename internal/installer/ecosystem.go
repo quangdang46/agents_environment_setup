@@ -2,6 +2,7 @@ package installer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -61,6 +62,11 @@ type Ecosystem struct {
 	verbose    bool
 	verboseLog io.Writer
 
+	// retry carries the backoff schedule for transient network failures.
+	// Nil means the production schedule; tests inject a zero schedule so
+	// a retry test asserts on attempt counts, not wall time.
+	retry *retrier
+
 	// destMu guards the Destination cache. destResolved is true only
 	// after binDir produced a non-empty directory without error; an
 	// empty or failed probe is never cached (see Destination).
@@ -111,14 +117,19 @@ func (e *Ecosystem) Install(ctx context.Context, a Action) error {
 		has = host.Has
 	}
 	if !has(e.Toolchain) {
-		return fmt.Errorf("install %s: strategy %s requires %q on PATH, which is not there; declare %s as a dependency",
-			a.Tool, e.name, e.Toolchain, e.Toolchain)
+		// The remedy names the toolchain's own setup, not a dependency
+		// declaration: the catalog does declare these dependencies, and
+		// the measured failure (log 30) was the toolchain tool itself
+		// failing earlier in the run — telling the user to declare what
+		// is already declared sends them to edit a correct manifest.
+		return fmt.Errorf("install %s: strategy %s requires %q on PATH, which is not there; the %s toolchain did not produce a usable binary — re-run 'aes setup %s'",
+			a.Tool, e.name, e.Toolchain, e.Toolchain, e.Toolchain)
 	}
 	cmd := e.Command(coord)
 	if e.verbose {
 		fmt.Fprintf(e.log(), "    → %s\n", cmd)
 	}
-	res, err := e.run()(ctx, cmd)
+	res, err := e.runWithRetry(ctx, cmd)
 	if err != nil {
 		// The captured tail goes into the ERROR, not just the log. A bare
 		// "command failed with exit code 1" tells a reader nothing they can
@@ -133,6 +144,69 @@ func (e *Ecosystem) Install(ctx context.Context, a Action) error {
 		}
 	}
 	return err
+}
+
+func (e *Ecosystem) retrier() retrier {
+	if e.retry != nil {
+		return *e.retry
+	}
+	return newRetrier()
+}
+
+// runWithRetry runs the install command, repeating it while the failure
+// looks like a transient network error (M10).
+//
+// Ecosystem installs fetch from a registry, and a registry hiccup used to
+// fail the tool outright — the retry layer covered only github-release
+// downloads. The attempt count is the download schedule's, and the waits
+// are the schedule's too: the first attempt runs immediately, then the
+// schedule's delays separate the retries.
+//
+// Three failures are never retried here. A timeout already spent the
+// full install budget; repeating it in place would triple that spend,
+// and the CLI's deferred pass (which IsTransient feeds) is the retry a
+// timeout can use. A cancelled context means the run is stopping. A
+// deterministic failure — a 404 package, a compile error — reads the
+// same on every attempt, so it returns on the first.
+func (e *Ecosystem) runWithRetry(ctx context.Context, cmd string) (exec.Result, error) {
+	r := e.retrier()
+	var res exec.Result
+	var err error
+	for i := range r.delays {
+		if i > 0 {
+			if serr := r.sleep(ctx, r.delays[i]); serr != nil {
+				return res, serr
+			}
+		}
+		res, err = e.run()(ctx, cmd)
+		if err == nil {
+			return res, nil
+		}
+		if i == len(r.delays)-1 || !ecosystemRetryable(ctx, res, err) {
+			break
+		}
+		if e.verbose {
+			fmt.Fprintf(e.log(), "    → attempt %d/%d failed (%v), retrying in %s\n",
+				i+1, len(r.delays), err, r.delays[i+1])
+		}
+	}
+	return res, err
+}
+
+// ecosystemRetryable reports whether a failed ecosystem install is worth
+// repeating in place: the output names a transient network failure, and
+// the failure is neither a timeout nor a cancellation.
+func ecosystemRetryable(ctx context.Context, res exec.Result, err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, exec.ErrTimeout) {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+		return false
+	}
+	return ecosystemTransientOutput(res.Stdout + "\n" + res.Stderr + "\n" + err.Error())
 }
 
 func (e *Ecosystem) failureIndent() string { return "    " }
