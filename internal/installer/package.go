@@ -902,16 +902,30 @@ func (p *PackageInstaller) ownerPackage(ctx context.Context, name string) string
 		if i < 0 {
 			continue
 		}
-		pkg := strings.TrimSpace(line[:i])
 		path := strings.TrimSpace(line[i+2:])
 		if filepath.Base(path) != name {
 			continue
 		}
-		if pkg == "" || seen[pkg] {
-			continue
+		// When several packages own the same file, dpkg prints them
+		// as one comma-separated list: "pkg1, pkg2: /path". The
+		// whole left side is not one package name — taking it as
+		// one produced `apt-get install -y --reinstall dpkg-dev,
+		// docker.io zsh`, and apt answered "Unable to locate
+		// package dpkg-dev,". So the list is split into its names,
+		// each name must be shell-safe on its own (a name that is
+		// not cannot ride unquoted into the install command), and
+		// duplicates collapse. The join back is with spaces: the
+		// result is a command line, where packages are separated
+		// by spaces and a comma is part of a name that does not
+		// exist.
+		for _, pkg := range strings.Split(line[:i], ",") {
+			pkg = strings.TrimSpace(pkg)
+			if pkg == "" || seen[pkg] || !shellSafeWord.MatchString(pkg) {
+				continue
+			}
+			seen[pkg] = true
+			owners = append(owners, pkg)
 		}
-		seen[pkg] = true
-		owners = append(owners, pkg)
 	}
 	return strings.Join(owners, " ")
 }
