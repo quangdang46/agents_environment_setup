@@ -45,7 +45,11 @@ mkdir -p "$SERVE" "$BIN_DIR"
 command -v go >/dev/null 2>&1 || { echo "go is required to build the fixture" >&2; exit 1; }
 
 echo "building fixture ($OS/$ARCH)"
-(cd "$ROOT" && CGO_ENABLED=0 go build -o "$BIN_DIR/aes" ./cmd/aes)
+# The fixture binary must report the fixture version ("test"): install.sh
+# verifies that the downloaded binary calls itself `aes <version>`, and a
+# plain `go build` reports "dev", which is exactly the mismatch that check
+# exists to catch.
+(cd "$ROOT" && CGO_ENABLED=0 go build -ldflags "-X main.version=test" -o "$BIN_DIR/aes" ./cmd/aes)
 tar -czf "$SERVE/$ASSET" -C "$BIN_DIR" aes
 
 digest() {
@@ -74,6 +78,7 @@ echo "0. version spelling: v-prefixed and bare agree on one asset"
 # and the result was a 404 that surfaced only after platform detection
 # succeeded.
 for spec in "vtest vtest" "test test"; do
+    # shellcheck disable=SC2086 # $spec is two words on purpose: version + label
     set -- $spec
     PREFIX="$WORK/vspelling-$1"
     OUT=$(sh "$INSTALL_SH" --base-url "file://$SERVE" --version "$1" --prefix "$PREFIX" 2>&1)
@@ -205,7 +210,11 @@ PY
         *"unsafe path"*) ok "archive with a ../ entry is rejected" ;;
         *)               bad "archive with a ../ entry is rejected" "$OUT" ;;
     esac
-    if [ ! -e "$PREFIX/bin/aes" ] && [ ! -e "$WORK/evil" ]; then
+    # The prefix directory itself now exists (preflight creates it before
+    # the download), so assert on the payload: no binary placed, and no
+    # regular file named "evil" anywhere under $WORK outside the fixture
+    # server directory.
+    if [ ! -e "$PREFIX/bin/aes" ] && [ -z "$(find "$WORK" -name evil -type f 2>/dev/null)" ]; then
         ok "nothing was extracted"
     else
         bad "nothing was extracted" "binary or ../evil present"
@@ -261,6 +270,238 @@ if [ -x "$LOOP_HOME/.aes/bin/aes" ]; then
 else
   bad "installed binary finds its own catalog" "no binary at $LOOP_HOME/.aes/bin/aes"
 fi
+
+echo
+echo "8. usage validation: missing/empty values and bad combinations -> exit 2"
+run_rc() { RC=0; OUT=$("$@" 2>&1) || RC=$?; }
+run_rc sh "$INSTALL_SH" --version
+if [ "$RC" = "2" ]; then case "$OUT" in *"requires a value"*) ok "--version without a value is a usage error" ;; *) bad "--version without a value is a usage error" "$OUT" ;; esac; else bad "--version without a value is a usage error" "exit $RC: $OUT"; fi
+run_rc sh "$INSTALL_SH" --prefix ''
+if [ "$RC" = "2" ]; then ok "--prefix '' is refused (never installs into /bin)"; else bad "--prefix '' is refused" "exit $RC: $OUT"; fi
+run_rc sh "$INSTALL_SH" --version ''
+if [ "$RC" = "2" ]; then ok "--version '' is refused, not silently latest"; else bad "--version '' is refused" "exit $RC: $OUT"; fi
+run_rc sh "$INSTALL_SH" --prefix /
+if [ "$RC" = "2" ]; then ok "--prefix / is refused"; else bad "--prefix / is refused" "exit $RC: $OUT"; fi
+run_rc sh "$INSTALL_SH" --easy-mode
+if [ "$RC" = "2" ]; then ok "unknown flag is a usage error"; else bad "unknown flag is a usage error" "exit $RC: $OUT"; fi
+run_rc sh "$INSTALL_SH" --yes --non-interactive
+if [ "$RC" = "2" ]; then ok "--yes with --non-interactive is a usage error"; else bad "--yes with --non-interactive is a usage error" "exit $RC: $OUT"; fi
+run_rc sh "$INSTALL_SH" --only jq
+if [ "$RC" = "2" ]; then ok "--only without a setup mode is a usage error"; else bad "--only without a setup mode is a usage error" "exit $RC: $OUT"; fi
+run_rc sh "$INSTALL_SH" --only 'jq;rm'
+if [ "$RC" = "2" ]; then ok "tool names with shell metacharacters are refused"; else bad "tool names with shell metacharacters are refused" "exit $RC: $OUT"; fi
+HELP_OUT="$WORK/help.out"; HELP_ERR="$WORK/help.err"
+sh "$INSTALL_SH" --help >"$HELP_OUT" 2>"$HELP_ERR"; RC=$?
+if [ "$RC" = "0" ] && grep -q 'Usage: install.sh' "$HELP_OUT"; then ok "--help prints usage to stdout, exit 0"; else bad "--help prints usage to stdout, exit 0" "exit $RC"; fi
+
+echo
+echo "9. exit-code contract: checksum -> 3, unsupported platform -> 4"
+run_rc sh "$INSTALL_SH" --base-url "file://$BAD" --version test --prefix "$WORK/mismatch2"
+if [ "$RC" = "3" ]; then ok "checksum mismatch exits 3"; else bad "checksum mismatch exits 3" "exit $RC: $OUT"; fi
+RC=0; OUT=$(AES_UNAME_M=ppc64 sh "$INSTALL_SH" --base-url "file://$EMPTY" --version test --prefix "$WORK/badarch2" 2>&1) || RC=$?
+if [ "$RC" = "4" ]; then ok "unsupported architecture exits 4"; else bad "unsupported architecture exits 4" "exit $RC: $OUT"; fi
+
+echo
+echo "10. CRLF checksums.txt parses"
+CRLF="$WORK/crlfserver"
+cp -r "$SERVE" "$CRLF"
+printf '%s  %s\r\n' "$(digest "$CRLF/$ASSET")" "$ASSET" > "$CRLF/checksums.txt"
+PREFIX="$WORK/crlf"
+run_rc sh "$INSTALL_SH" --base-url "file://$CRLF" --version test --prefix "$PREFIX"
+if [ "$RC" = "0" ] && [ -x "$PREFIX/bin/aes" ]; then ok "CRLF checksums.txt installs"; else bad "CRLF checksums.txt installs" "exit $RC: $OUT"; fi
+
+echo
+echo "11. binary identity: links and wrong versions are refused"
+if command -v python3 >/dev/null 2>&1; then
+    SYMSRV="$WORK/symserver"; mkdir -p "$SYMSRV"
+    python3 - "$SYMSRV/$ASSET" <<'PY'
+import sys, tarfile
+with tarfile.open(sys.argv[1], "w:gz") as t:
+    info = tarfile.TarInfo("aes")
+    info.type = tarfile.SYMTYPE
+    info.linkname = "/bin/true"
+    t.addfile(info)
+PY
+    (cd "$SYMSRV" && printf '%s  %s\n' "$(digest "$SYMSRV/$ASSET")" "$ASSET" > checksums.txt)
+    PREFIX="$WORK/symlink"
+    run_rc sh "$INSTALL_SH" --base-url "file://$SYMSRV" --version test --prefix "$PREFIX"
+    if [ "$RC" = "3" ] && [ ! -e "$PREFIX/bin/aes" ]; then ok "symlink aes entry is rejected, nothing placed"; else bad "symlink aes entry is rejected" "exit $RC: $OUT"; fi
+
+    WRONGSRV="$WORK/wrongserver"; mkdir -p "$WRONGSRV/stage"
+    printf '#!/bin/sh\necho "aes 9.9.9"\n' > "$WRONGSRV/stage/aes"
+    chmod +x "$WRONGSRV/stage/aes"
+    tar -czf "$WRONGSRV/$ASSET" -C "$WRONGSRV/stage" aes
+    (cd "$WRONGSRV" && printf '%s  %s\n' "$(digest "$WRONGSRV/$ASSET")" "$ASSET" > checksums.txt)
+    PREFIX="$WORK/wrongver"
+    run_rc sh "$INSTALL_SH" --base-url "file://$WRONGSRV" --version test --prefix "$PREFIX"
+    if [ "$RC" = "6" ] && [ ! -e "$PREFIX/bin/aes" ]; then ok "binary reporting the wrong version exits 6, nothing placed"; else bad "binary reporting the wrong version exits 6" "exit $RC: $OUT"; fi
+
+    # Rollback contract: a bad download must not displace a working aes.
+    PREFIX="$WORK/rollback"
+    run_rc sh "$INSTALL_SH" --base-url "file://$SERVE" --version test --prefix "$PREFIX"
+    run_rc sh "$INSTALL_SH" --base-url "file://$WRONGSRV" --version test --prefix "$PREFIX"
+    if [ "$RC" = "6" ] && [ "$("$PREFIX/bin/aes" --version 2>/dev/null)" = "aes test" ]; then
+        ok "failed verification leaves the previous aes in place"
+    else
+        bad "failed verification leaves the previous aes in place" "exit $RC: $OUT"
+    fi
+
+    # A pre-existing symlink at DEST is replaced, never followed.
+    PREFIX="$WORK/destlink"
+    mkdir -p "$PREFIX/bin"
+    ln -s /bin/true "$PREFIX/bin/aes"
+    run_rc sh "$INSTALL_SH" --base-url "file://$SERVE" --version test --prefix "$PREFIX"
+    if [ "$RC" = "0" ] && [ ! -L "$PREFIX/bin/aes" ] && [ "$("$PREFIX/bin/aes" --version 2>/dev/null)" = "aes test" ]; then
+        ok "symlink at DEST is replaced by the real binary"
+    else
+        bad "symlink at DEST is replaced by the real binary" "exit $RC: $OUT"
+    fi
+else
+    skip "binary identity cases" "python3 not available"
+fi
+
+echo
+echo "12. rerun skips the download; downgrade warns"
+PREFIX="$WORK/rerun"
+run_rc sh "$INSTALL_SH" --base-url "file://$SERVE" --version test --prefix "$PREFIX"
+INODE1=$(stat -c %i "$PREFIX/bin/aes" 2>/dev/null || stat -f %i "$PREFIX/bin/aes")
+run_rc sh "$INSTALL_SH" --base-url "file://$SERVE" --version test --prefix "$PREFIX"
+INODE2=$(stat -c %i "$PREFIX/bin/aes" 2>/dev/null || stat -f %i "$PREFIX/bin/aes")
+case "$OUT" in *"already installed"*) ok "rerun reports already installed" ;; *) bad "rerun reports already installed" "$OUT" ;; esac
+if [ "$INODE1" = "$INODE2" ]; then ok "rerun does not replace the binary"; else bad "rerun does not replace the binary" "inode $INODE1 -> $INODE2"; fi
+if [ ! -e "$PREFIX/.bootstrap.lock" ]; then ok "bootstrap lock is cleaned up after success"; else bad "bootstrap lock is cleaned up after success" "lock remains"; fi
+
+for V in 1.0 0.9; do
+    mkdir -p "$WORK/ver-$V/build" "$WORK/ver-$V/serve"
+    (cd "$ROOT" && CGO_ENABLED=0 go build -ldflags "-X main.version=$V" -o "$WORK/ver-$V/build/aes" ./cmd/aes)
+    tar -czf "$WORK/ver-$V/serve/aes-$V-$OS-$ARCH.tar.gz" -C "$WORK/ver-$V/build" aes
+    (cd "$WORK/ver-$V/serve" && printf '%s  %s\n' "$(digest "$WORK/ver-$V/serve/aes-$V-$OS-$ARCH.tar.gz")" "aes-$V-$OS-$ARCH.tar.gz" > checksums.txt)
+done
+PREFIX="$WORK/downgrade"
+run_rc sh "$INSTALL_SH" --base-url "file://$WORK/ver-1.0/serve" --version 1.0 --prefix "$PREFIX"
+run_rc sh "$INSTALL_SH" --base-url "file://$WORK/ver-0.9/serve" --version 0.9 --prefix "$PREFIX"
+case "$OUT" in *"downgrading aes from 1.0 to 0.9"*) ok "downgrade warns explicitly" ;; *) bad "downgrade warns explicitly" "$OUT" ;; esac
+if [ "$("$PREFIX/bin/aes" --version 2>/dev/null)" = "aes 0.9" ]; then ok "explicitly pinned downgrade still installs"; else bad "explicitly pinned downgrade still installs" "$OUT"; fi
+
+echo
+echo "13. lock, relative prefix, DEST-is-directory, TMPDIR fallback, HOME unset"
+PREFIX="$WORK/locked"
+mkdir -p "$PREFIX/.bootstrap.lock"
+printf '4242\n' > "$PREFIX/.bootstrap.lock/pid"
+run_rc sh "$INSTALL_SH" --base-url "file://$SERVE" --version test --prefix "$PREFIX"
+if [ "$RC" = "1" ]; then case "$OUT" in *"already running"*) ok "held lock refuses a second bootstrap" ;; *) bad "held lock refuses a second bootstrap" "$OUT" ;; esac; else bad "held lock refuses a second bootstrap" "exit $RC: $OUT"; fi
+rm -rf "$PREFIX/.bootstrap.lock"
+run_rc sh "$INSTALL_SH" --base-url "file://$SERVE" --version test --prefix "$PREFIX"
+if [ "$RC" = "0" ] && [ -x "$PREFIX/bin/aes" ]; then ok "bootstrap proceeds once the lock is gone"; else bad "bootstrap proceeds once the lock is gone" "exit $RC: $OUT"; fi
+
+RC=0; OUT=$(cd "$WORK" && sh "$INSTALL_SH" --base-url "file://$SERVE" --version test --prefix relp 2>&1) || RC=$?
+case "$OUT" in *"export PATH=\"$WORK/relp/bin:"*) ok "relative prefix prints an absolute PATH hint" ;; *) bad "relative prefix prints an absolute PATH hint" "exit $RC: $OUT" ;; esac
+
+PREFIX="$WORK/destdir"
+mkdir -p "$PREFIX/bin/aes"
+run_rc sh "$INSTALL_SH" --base-url "file://$SERVE" --version test --prefix "$PREFIX"
+if [ "$RC" = "1" ]; then case "$OUT" in *"exists as a directory"*) ok "DEST as a directory fails in preflight" ;; *) bad "DEST as a directory fails in preflight" "$OUT" ;; esac; else bad "DEST as a directory fails in preflight" "exit $RC: $OUT"; fi
+
+PREFIX="$WORK/tmpfallback"
+RC=0; OUT=$(TMPDIR="$WORK/no-such-tmpdir" sh "$INSTALL_SH" --base-url "file://$SERVE" --version test --prefix "$PREFIX" 2>&1) || RC=$?
+if [ "$RC" = "0" ] && [ -x "$PREFIX/bin/aes" ]; then ok "broken TMPDIR falls back instead of dying"; else bad "broken TMPDIR falls back instead of dying" "exit $RC: $OUT"; fi
+
+PREFIX="$WORK/nohome"
+RC=0; OUT=$(env -i PATH="/usr/bin:/bin" AES_RETRY_DELAY=0 sh "$INSTALL_SH" --base-url "file://$SERVE" --version test --prefix "$PREFIX" 2>&1) || RC=$?
+if [ "$RC" = "0" ] && [ -x "$PREFIX/bin/aes" ]; then ok "HOME unset with explicit prefix installs and verifies"; else bad "HOME unset with explicit prefix installs and verifies" "exit $RC: $OUT"; fi
+RC=0; OUT=$(env -i PATH="/usr/bin:/bin" sh "$INSTALL_SH" --help 2>&1) || RC=$?
+if [ "$RC" = "0" ]; then case "$OUT" in *"Usage: install.sh"*) ok "HOME unset --help still works" ;; *) bad "HOME unset --help still works" "$OUT" ;; esac; else bad "HOME unset --help still works" "exit $RC: $OUT"; fi
+
+echo
+echo "14. download fallback: broken curl, working wget"
+if command -v python3 >/dev/null 2>&1 && command -v wget >/dev/null 2>&1; then
+    HTTPSRV="$WORK/httpserve"
+    cp -r "$SERVE" "$HTTPSRV"
+    PORT=18773
+    python3 -m http.server "$PORT" --directory "$HTTPSRV" >/dev/null 2>&1 &
+    SRV_PID=$!
+    READY=0
+    _i=0
+    while [ "$_i" -lt 20 ]; do
+        if wget -qO- "http://127.0.0.1:$PORT/checksums.txt" >/dev/null 2>&1; then READY=1; break; fi
+        sleep 1 2>/dev/null || true
+        _i=$((_i + 1))
+    done
+    if [ "$READY" = "1" ]; then
+        FAKEBIN="$WORK/fakebin"
+        mkdir -p "$FAKEBIN"
+        printf '#!/bin/sh\necho "curl: (22) simulated failure" >&2\nexit 22\n' > "$FAKEBIN/curl"
+        chmod +x "$FAKEBIN/curl"
+        PREFIX="$WORK/wgetfallback"
+        RC=0; OUT=$(PATH="$FAKEBIN:/usr/bin:/bin" AES_RETRY_DELAY=0 sh "$INSTALL_SH" --base-url "http://127.0.0.1:$PORT" --version test --prefix "$PREFIX" 2>&1) || RC=$?
+        if [ "$RC" = "0" ] && [ -x "$PREFIX/bin/aes" ]; then ok "curl failure falls back to wget"; else bad "curl failure falls back to wget" "exit $RC: $OUT"; fi
+    else
+        skip "curl failure falls back to wget" "local HTTP fixture did not start"
+    fi
+    kill "$SRV_PID" 2>/dev/null || true
+else
+    skip "curl failure falls back to wget" "python3 or wget not available"
+fi
+
+echo
+echo "15. one-command chaining with a fake aes"
+FAKESRV="$WORK/fakeserver"
+mkdir -p "$FAKESRV/stage"
+cat > "$FAKESRV/stage/aes" <<'FAKE'
+#!/bin/sh
+case "${1:-}" in
+    --version) echo "aes test" ;;
+    setup)
+        printf 'setup args: %s\n' "$*" >> "$FAKE_LOG"
+        IFS= read -r line || line="EOF"
+        printf 'setup stdin: %s\n' "$line" >> "$FAKE_LOG"
+        exit "${FAKE_SETUP_RC:-0}" ;;
+    env)
+        printf 'env args: %s\n' "$*" >> "$FAKE_LOG"
+        exit 0 ;;
+    *) echo "fake aes: unknown command ${1:-}" >&2; exit 2 ;;
+esac
+FAKE
+chmod +x "$FAKESRV/stage/aes"
+tar -czf "$FAKESRV/$ASSET" -C "$FAKESRV/stage" aes
+(cd "$FAKESRV" && printf '%s  %s\n' "$(digest "$FAKESRV/$ASSET")" "$ASSET" > checksums.txt)
+
+FAKESUDO="$WORK/fakesudo"
+mkdir -p "$FAKESUDO"
+# shellcheck disable=SC2016 # $FAKE_LOG must expand when the fake sudo runs, not now
+printf '#!/bin/sh\necho "sudo called: $*" >> "$FAKE_LOG"\nexit 0\n' > "$FAKESUDO/sudo"
+chmod +x "$FAKESUDO/sudo"
+
+printf 'tty-marker\n' > "$WORK/faketty"
+FAKE_LOG="$WORK/fake-yes.log"; : > "$FAKE_LOG"
+PREFIX="$WORK/chain-yes"
+RC=0; OUT=$(FAKE_LOG="$FAKE_LOG" FAKE_SETUP_RC=0 AES_TTY="$WORK/faketty" PATH="$FAKESUDO:$PATH" sh "$INSTALL_SH" --base-url "file://$FAKESRV" --version test --prefix "$PREFIX" --yes --only jq 2>&1) || RC=$?
+if [ "$RC" = "0" ]; then ok "--yes chain exits 0"; else bad "--yes chain exits 0" "exit $RC: $OUT"; fi
+if grep -q 'setup args: setup --yes --only jq' "$FAKE_LOG"; then ok "--yes and --only reach aes setup"; else bad "--yes and --only reach aes setup" "$(cat "$FAKE_LOG")"; fi
+if grep -q 'setup stdin: tty-marker' "$FAKE_LOG"; then ok "setup stdin comes from the tty, not the script pipe"; else bad "setup stdin comes from the tty" "$(cat "$FAKE_LOG")"; fi
+if grep -q 'env args: env --write --link-shell' "$FAKE_LOG"; then ok "shell environment is linked after setup"; else bad "shell environment is linked after setup" "$(cat "$FAKE_LOG")"; fi
+if grep -q 'sudo called' "$FAKE_LOG"; then bad "bootstrap itself never calls sudo" "$(cat "$FAKE_LOG")"; else ok "bootstrap itself never calls sudo"; fi
+case "$OUT" in *"Done — your AI coding environment is ready"*) ok "--yes prints the plain-language done summary" ;; *) bad "--yes prints the plain-language done summary" "$OUT" ;; esac
+
+FAKE_LOG="$WORK/fake-ni.log"; : > "$FAKE_LOG"
+PREFIX="$WORK/chain-ni"
+RC=0; OUT=$(FAKE_LOG="$FAKE_LOG" FAKE_SETUP_RC=5 PATH="$FAKESUDO:$PATH" sh "$INSTALL_SH" --base-url "file://$FAKESRV" --version test --prefix "$PREFIX" --non-interactive --only jq 2>&1) || RC=$?
+if [ "$RC" = "5" ]; then ok "setup exit 5 propagates through the bootstrap"; else bad "setup exit 5 propagates" "exit $RC: $OUT"; fi
+if grep -q 'setup stdin: EOF' "$FAKE_LOG"; then ok "non-interactive setup stdin is /dev/null"; else bad "non-interactive setup stdin is /dev/null" "$(cat "$FAKE_LOG")"; fi
+case "$OUT" in *"To continue, run the same command again"*"--non-interactive"*) ok "failure prints a resume command with the original flags" ;; *) bad "failure prints a resume command" "$OUT" ;; esac
+# Resume: rerunning the same command picks up where it stopped.
+RC=0; OUT=$(FAKE_LOG="$FAKE_LOG" FAKE_SETUP_RC=0 PATH="$FAKESUDO:$PATH" sh "$INSTALL_SH" --base-url "file://$FAKESRV" --version test --prefix "$PREFIX" --non-interactive --only jq 2>&1) || RC=$?
+if [ "$RC" = "0" ]; then case "$OUT" in *"already installed"*) ok "resume rerun skips the download and finishes" ;; *) bad "resume rerun skips the download and finishes" "$OUT" ;; esac; else bad "resume rerun finishes" "exit $RC: $OUT"; fi
+
+FAKE_LOG="$WORK/fake-dry.log"; : > "$FAKE_LOG"
+PREFIX="$WORK/chain-dry"
+RC=0; OUT=$(FAKE_LOG="$FAKE_LOG" FAKE_SETUP_RC=0 sh "$INSTALL_SH" --base-url "file://$FAKESRV" --version test --prefix "$PREFIX" --dry-run --only jq 2>&1) || RC=$?
+if [ "$RC" = "0" ] && grep -q -- '--dry-run' "$FAKE_LOG"; then ok "--dry-run reaches setup"; else bad "--dry-run reaches setup" "exit $RC: $OUT $(cat "$FAKE_LOG")"; fi
+if grep -q 'env args:' "$FAKE_LOG"; then bad "dry run does not link the shell" "$(cat "$FAKE_LOG")"; else ok "dry run does not link the shell"; fi
+
+PREFIX="$WORK/chain-notty"
+RC=0; OUT=$(AES_TTY="$WORK/no-such-tty" sh "$INSTALL_SH" --base-url "file://$FAKESRV" --version test --prefix "$PREFIX" --yes 2>&1) || RC=$?
+if [ "$RC" = "2" ]; then case "$OUT" in *"--non-interactive instead"*) ok "--yes without a tty is a usage error naming the alternative" ;; *) bad "--yes without a tty names the alternative" "$OUT" ;; esac; else bad "--yes without a tty is a usage error" "exit $RC: $OUT"; fi
 
 # --------------------------------------------------------------- summary
 
