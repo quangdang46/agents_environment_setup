@@ -123,7 +123,7 @@ func (e *Ecosystem) Install(ctx context.Context, a Action) error {
 		// failing earlier in the run — telling the user to declare what
 		// is already declared sends them to edit a correct manifest.
 		return fmt.Errorf("install %s: strategy %s requires %q on PATH, which is not there; the %s toolchain did not produce a usable binary — re-run 'aes setup %s'",
-			a.Tool, e.name, e.Toolchain, e.Toolchain, e.Toolchain)
+			a.Tool, e.name, e.Toolchain, e.Toolchain, e.toolchainTool())
 	}
 	cmd := e.Command(coord)
 	if e.verbose {
@@ -210,6 +210,18 @@ func ecosystemRetryable(ctx context.Context, res exec.Result, err error) bool {
 }
 
 func (e *Ecosystem) failureIndent() string { return "    " }
+
+// toolchainTool is the catalog tool that provides the toolchain
+// binary, for remedies that name a setup command. The binary and
+// the tool share a name except for cargo, which the catalog ships
+// as the `rust` tool — a remedy saying `aes setup cargo` would name
+// a tool that does not exist.
+func (e *Ecosystem) toolchainTool() string {
+	if e.Toolchain == "cargo" {
+		return "rust"
+	}
+	return e.Toolchain
+}
 
 // SetVerboseLog enables command logging for --verbose. It satisfies the
 // CLI's verboseLogger seam so verbosity is set post-resolution and cannot

@@ -234,11 +234,13 @@ func (r *Registry) Install(ctx context.Context, a Action) error {
 // DestinationFor reports where a strategy's binaries land, so envgen can add
 // that directory to PATH.
 //
-// The second return is false for strategies that contribute nothing: brew
+// The second return is false when there is no directory to add: brew
 // and apt already put their binaries on PATH, so adding anything for them
-// would be noise. An empty directory with true means the strategy has a
-// destination it could not resolve — npm without a reachable npm, say — and
-// envgen should skip it rather than guess.
+// would be noise, and a strategy whose destination could not be resolved
+// yet — npm before npm exists, say — reports false rather than an empty
+// directory a caller might mistake for an answer. The resolution is not
+// cached on failure, so a later call in the same run can succeed once
+// the toolchain lands.
 func (r *Registry) DestinationFor(ctx context.Context, strategy string) (string, bool) {
 	inst, err := r.Get(strategy)
 	if err != nil {

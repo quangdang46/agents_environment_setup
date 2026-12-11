@@ -166,7 +166,14 @@ func TestEcosystemRequiresToolchain(t *testing.T) {
 			if strings.Contains(err.Error(), "declare") {
 				t.Errorf("error %q still tells the user to declare a dependency", err)
 			}
-			if want := "aes setup " + tc.tool; !strings.Contains(err.Error(), want) {
+			// The remedy names the catalog tool that provides the
+			// toolchain binary: cargo ships as the `rust` tool, so
+			// `aes setup cargo` would name a tool that does not exist.
+			remedyTool := tc.tool
+			if remedyTool == "cargo" {
+				remedyTool = "rust"
+			}
+			if want := "aes setup " + remedyTool; !strings.Contains(err.Error(), want) {
 				t.Errorf("error %q does not offer the remedy %q", err, want)
 			}
 			if !strings.Contains(err.Error(), "did not produce a usable binary") {
