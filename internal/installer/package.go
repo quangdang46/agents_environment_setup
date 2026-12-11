@@ -559,11 +559,19 @@ func (p *PackageInstaller) installApt(ctx context.Context, a Action) error {
 		if err := p.EnsureAptUpdate(ctx, manual); err != nil {
 			return err
 		}
-		res, err := p.unprivileged()(ctx, base)
-		if err != nil {
+		// The transient retry applies here too: a mirror hiccup does
+		// not care whether the process is root.
+		for attempt := 0; ; attempt++ {
+			res, err := p.unprivileged()(ctx, base)
+			if err == nil {
+				return nil
+			}
+			if attempt == 0 && aptTransientOutput(res.Stdout+"\n"+res.Stderr) {
+				p.detail("apt install of %s failed transiently; retrying once", a.Tool)
+				continue
+			}
 			return fmt.Errorf("install %s: %w%s", a.Tool, err, aptFailureDetail(res))
 		}
-		return nil
 	}
 
 	if p.Preauthorized || p.mode() == ModeNonInteractive {
