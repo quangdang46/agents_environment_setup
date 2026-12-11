@@ -38,9 +38,15 @@
 # UPDATE 2026-12-11: the node tool now installs NodeSource Node 22 on
 # linux (floor 22.19, current build 22.24.0), which satisfies the
 # >=22.19.0 engines floor — the blocker above is gone in principle.
-# What remains is evidence: tested stays false until both layers pass
-# on a linux host carrying the NodeSource build. The measurement above
-# stands as the record of why the distro runtime could not run this.
+# The measurement above stands as the record of why the distro runtime
+# could not run this.
+#
+# UPDATE 2026-12-11 (retest round 2, Run 5): the evidence landed. On a
+# clean linux/amd64 machine carrying the NodeSource build, pi 1.9.0
+# installed with no workaround and `aes verify` reported it ok — Layer 2
+# proof; the Layer 1 fixture (`pi --version`, floor 1.2.0) passes in CI.
+# tested is therefore true, scoped to linux/amd64: darwin has no Layer 2
+# proof yet, so the resolver skips pi there rather than claiming it.
 #
 # node and npm are declared as dependencies so the resolver installs
 # them first; on darwin (brew node) pi runs, and on linux it now gets
@@ -48,10 +54,13 @@
 name: pi
 description: Pi, a minimal extensible agent harness (earendil-works) CLI
 category: agent
+default: true
 dependencies:
   - node
   - npm
-tested: false
+tested: true
+tested_on:
+  - linux/amd64
 tags:
   - agent
 verify:
