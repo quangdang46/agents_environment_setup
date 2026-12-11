@@ -477,3 +477,18 @@ func TestGenerateRequiresHome(t *testing.T) {
 func shellSingle(p string) string {
 	return "'" + strings.ReplaceAll(p, "'", `'\''`) + "'"
 }
+
+// npm installs into the AES prefix, so its destination is the AES
+// bin directory — the one env.sh always carries — not a directory
+// learned from `npm prefix -g`, which names npm's global prefix
+// that aes never writes to (retest B-3).
+func TestNPMDestinationIsAESBin(t *testing.T) {
+	home := t.TempDir()
+	dir, ok := defaultDestination(manifest.StrategyNPM, home)
+	if !ok {
+		t.Fatal("npm contributes no destination")
+	}
+	if want := filepath.Join(home, "bin"); dir != want {
+		t.Errorf("npm destination = %q, want %q", dir, want)
+	}
+}

@@ -35,9 +35,11 @@ type Ecosystem struct {
 	Toolchain string
 	// Command renders the install command for a pinned package coordinate.
 	Command func(coord string) string
-	// binDir resolves where this ecosystem writes binaries. It is lazy
-	// because npm's answer requires running npm.
+	// binDir resolves where this ecosystem writes binaries.
 	binDir func(context.Context) (string, error)
+	// validate refuses a strategy configuration that cannot install
+	// correctly, before any command runs. Nil means always valid.
+	validate func() error
 
 	// Host answers "is the toolchain present". Nil means the current host.
 	Host *platform.Host
@@ -124,6 +126,11 @@ func (e *Ecosystem) Install(ctx context.Context, a Action) error {
 		// is already declared sends them to edit a correct manifest.
 		return fmt.Errorf("install %s: strategy %s requires %q on PATH, which is not there; the %s toolchain did not produce a usable binary — re-run 'aes setup %s'",
 			a.Tool, e.name, e.Toolchain, e.Toolchain, e.toolchainTool())
+	}
+	if e.validate != nil {
+		if err := e.validate(); err != nil {
+			return fmt.Errorf("install %s: %w", a.Tool, err)
+		}
 	}
 	cmd := e.Command(coord)
 	if e.verbose {

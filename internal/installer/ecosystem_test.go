@@ -75,10 +75,13 @@ func TestEcosystemCommandLine(t *testing.T) {
 		},
 		{
 			name:  "npm",
-			build: NewNPMInstaller,
+			build: func() *Ecosystem { return NewNPMInstaller("/home/test/.aes") },
 			coord: "npm:some-cli@2.0.0",
 			tool:  "npm",
-			want:  "npm install -g some-cli@2.0.0",
+			// The prefix is AES's own: a bare `npm install -g` writes
+			// into npm's global prefix (/usr on a distro node), which
+			// an unprivileged user cannot write — retest B-3.
+			want: "env NPM_CONFIG_PREFIX='/home/test/.aes' npm install -g some-cli@2.0.0",
 		},
 		{
 			name:  "cargo",
@@ -136,7 +139,7 @@ func TestEcosystemRequiresToolchain(t *testing.T) {
 		tool  string
 	}{
 		{"go", NewGoInstaller, "github.com/x/y@v1.0.0", "go"},
-		{"npm", NewNPMInstaller, "npm:cli@1.0.0", "npm"},
+		{"npm", func() *Ecosystem { return NewNPMInstaller("/home/test/.aes") }, "npm:cli@1.0.0", "npm"},
 		{"cargo", NewCargoInstaller, "cargo:crate@1.0.0", "cargo"},
 		{"uv", NewUVInstaller, "uv:tool@1.0.0", "uv"},
 	} {
@@ -235,28 +238,63 @@ func TestEcosystemDestination(t *testing.T) {
 	})
 }
 
-func TestNPMBinDirAsksNPM(t *testing.T) {
+// npm installs into the AES-owned prefix, never into npm's global
+// prefix. A bare `npm install -g` on a distro node writes under
+// /usr/lib/node_modules, which an unprivileged user cannot write:
+// every npm tool failed with EACCES on a clean machine (retest B-3).
+// The fake runner stands in for that unwritable /usr: it refuses any
+// command that does not carry the AES prefix, and installs into the
+// prefix when it does.
+func TestNPMInstallsIntoAESPrefix(t *testing.T) {
 	t.Parallel()
 
-	prefix := "/opt/whatever"
-	dir := NPMBinDir(context.Background(), func(context.Context, string) (string, error) {
-		return prefix + "\n", nil
-	})
-	if want := filepath.Join(prefix, "bin"); dir != want {
-		t.Errorf("NPMBinDir() = %q, want %q", dir, want)
+	prefix := t.TempDir()
+	inst := NewNPMInstaller(prefix)
+	inst.Host = presentHost()
+	inst.Run = func(_ context.Context, cmd string) (exec.Result, error) {
+		if !strings.Contains(cmd, "NPM_CONFIG_PREFIX="+exec.ShellQuote(prefix)) {
+			return exec.Result{ExitCode: 243}, errors.New("npm error EACCES: permission denied, mkdir '/usr/lib/node_modules/wrangler'")
+		}
+		bin := filepath.Join(prefix, "bin")
+		if err := os.MkdirAll(bin, 0o755); err != nil {
+			return exec.Result{}, err
+		}
+		if err := os.WriteFile(filepath.Join(bin, "wrangler"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+			return exec.Result{}, err
+		}
+		return exec.Result{ExitCode: 0}, nil
 	}
 
-	t.Run("a failing probe yields no directory rather than a guess", func(t *testing.T) {
-		t.Parallel()
-		dir := NPMBinDir(context.Background(), func(context.Context, string) (string, error) {
-			return "", errors.New("npm: command not found")
-		})
-		// A wrong path on PATH is worse than a missing one: envgen skips
-		// an empty directory, but would faithfully add a wrong one.
-		if dir != "" {
-			t.Errorf("NPMBinDir() = %q, want \"\" when npm cannot be queried", dir)
-		}
-	})
+	if err := inst.Install(context.Background(), ecoAction(t, "npm:wrangler@4.172.1")); err != nil {
+		t.Fatalf("Install into the AES prefix: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(prefix, "bin", "wrangler")); err != nil {
+		t.Errorf("the binary did not land in the AES prefix bin: %v", err)
+	}
+	dest := inst.Destination(context.Background())
+	if want := filepath.Join(prefix, "bin"); dest != want {
+		t.Errorf("Destination() = %q, want %q (the prefix bin env.sh already puts on PATH)", dest, want)
+	}
+}
+
+// Without an AES prefix the npm strategy refuses rather than falling
+// back to npm's global prefix: the fallback is the EACCES bug.
+func TestNPMWithoutPrefixRefuses(t *testing.T) {
+	t.Parallel()
+
+	inst := NewNPMInstaller("")
+	inst.Host = presentHost()
+	ran := false
+	inst.Run = func(context.Context, string) (exec.Result, error) {
+		ran = true
+		return exec.Result{}, nil
+	}
+	if err := inst.Install(context.Background(), ecoAction(t, "npm:wrangler@4.172.1")); err == nil {
+		t.Fatal("npm installed with no AES prefix")
+	}
+	if ran {
+		t.Error("the install command ran despite the missing prefix")
+	}
 }
 
 // TestRegistryDestinationFor is the seam envgen consumes.
@@ -349,7 +387,7 @@ func TestEcosystemRetriesTransientNetworkFailure(t *testing.T) {
 
 	t.Run("network fails twice then succeeds", func(t *testing.T) {
 		t.Parallel()
-		e := NewNPMInstaller()
+		e := NewNPMInstaller("/home/test/.aes")
 		e.Host = presentHost()
 		e.HasToolchain = func(string) bool { return true }
 		zeroRetry(e)
@@ -372,7 +410,7 @@ func TestEcosystemRetriesTransientNetworkFailure(t *testing.T) {
 
 	t.Run("404 package is not retried", func(t *testing.T) {
 		t.Parallel()
-		e := NewNPMInstaller()
+		e := NewNPMInstaller("/home/test/.aes")
 		e.Host = presentHost()
 		e.HasToolchain = func(string) bool { return true }
 		zeroRetry(e)
@@ -545,34 +583,18 @@ func TestDestinationForEmptyIsNotOK(t *testing.T) {
 	}
 }
 
-// The npm prefix probe must be bounded by npmPrefixTimeout, not by the
-// install runner's DefaultTimeout.
-//
-// The probe used to be routed through e.run(), which is the install runner,
-// so a local query that answers in milliseconds was given ten minutes. A hung
-// npm then stalled `aes setup` at the Retain step — before any install output
-// — for the full budget. The budget belongs to the query, not to the command
-// that happens to run it.
-func TestNPMProbeIsBoundedByTheProbeBudget(t *testing.T) {
+// The npm destination needs no probe: the prefix is AES's own, so
+// Destination answers from the prefix alone and cannot stall on a
+// hung npm the way the old `npm prefix -g` query could.
+func TestNPMDestinationNeedsNoProbe(t *testing.T) {
 	t.Parallel()
 
-	// A runner that never returns, standing in for a hung npm.
-	blocked := func(context.Context, string) (exec.Result, error) {
-		select {} // never returns
+	inst := NewNPMInstaller("/home/test/.aes")
+	inst.Run = func(context.Context, string) (exec.Result, error) {
+		select {} // a hung npm must not matter: nothing may run it
 	}
-
-	// The production wiring: NewNPMInstaller's probe, not a hand-built one.
-	inst := NewNPMInstaller()
-	inst.Run = blocked
-
-	start := time.Now()
-	_ = inst.Destination(context.Background())
-	elapsed := time.Since(start)
-
-	// npmPrefixTimeout is 10s; allow slack for scheduling, but the point is
-	// that this is seconds, not the 10-minute DefaultTimeout.
-	if elapsed > 30*time.Second {
-		t.Errorf("the npm prefix probe blocked for %s; it is using the install "+
-			"runner's budget, not npmPrefixTimeout", elapsed)
+	dest := inst.Destination(context.Background())
+	if want := filepath.Join("/home/test/.aes", "bin"); dest != want {
+		t.Errorf("Destination() = %q, want %q", dest, want)
 	}
 }

@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"sync"
 
@@ -168,7 +169,7 @@ func NewRegistryWithMode(binDir string, mode PrivilegeMode) *Registry {
 	}
 	r.Register(manifest.StrategyPackage, &PackageInstaller{Mode: mode})
 	r.Register(manifest.StrategyGo, NewGoInstaller())
-	r.Register(manifest.StrategyNPM, NewNPMInstaller())
+	r.Register(manifest.StrategyNPM, NewNPMInstaller(filepath.Dir(binDir)))
 	r.Register(manifest.StrategyCargo, NewCargoInstaller())
 	r.Register(manifest.StrategyUV, NewUVInstaller())
 	return r
