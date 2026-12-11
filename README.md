@@ -16,7 +16,7 @@
 
 **One command takes a machine from nothing to a complete AI coding environment — and exits 0 only when it actually is.**
 
-`aes setup` resolves a typed catalog into a dependency-ordered list of actions, verifies what is already on the box, installs only what is missing, verifies again, and refuses to call the run done until every action's binary is real and runnable. **v0.1.1: 69 tools in the catalog, 68 verified end to end.**
+`aes setup` resolves a typed catalog into a dependency-ordered list of actions, verifies what is already on the box, installs only what is missing, verifies again, and refuses to call the run done until every action's binary is real and runnable. **v0.1.1: 69 tools in the catalog, 69 verified end to end.**
 
 <div align="center">
 
@@ -527,16 +527,18 @@ This is an active, pre-1.0 project. Stated plainly:
   `checksums.txt`, published by the release workflow. `install.sh` downloads a
   checksum-verified binary; `aes setup` then installs and verifies the default
   set end to end.
-- **69 tools in the catalog, 68 `tested: true` and 67 `default: true`.** The one
-  exception is `pi`: every published version requires `node >= 22.19`, which
-  Ubuntu 24.04's distro Node (18.19.1) cannot run. The `node` tool now
-  installs NodeSource Node 22 on linux, so the runtime blocker is gone;
-  `pi` stays at `tested: false` until both proof layers pass on that build.
+- **69 tools in the catalog, 69 `tested: true` and 68 `default: true`.**
+  `pi` was the last holdout: every published version requires
+  `node >= 22.19`, which Ubuntu 24.04's distro Node (18.19.1) cannot run.
+  The `node` tool installs NodeSource Node 22 on linux, and on
+  2026-12-11 pi 1.9.0 installed cleanly on that build in a clean-machine
+  retest with `aes verify` reporting it ok — both proof layers pass, so
+  `pi` is `tested: true`, scoped to `linux/amd64` (no darwin proof yet).
   (`hex` is proven on `darwin/arm64` only — its cask refuses other
   architectures — and is not in the default set.)
 - **The proof is per platform, and the scope is narrow.** Counted from the
   manifests (`tested_on` entries, including the non-default `hex`): 55 tools
-  proven on `darwin/arm64`, 63 on `linux/amd64`, 35 on
+  proven on `darwin/arm64`, 64 on `linux/amd64`, 35 on
   `linux/arm64`, none on `darwin/amd64`. The release ships a `darwin/amd64`
   binary of `aes` itself, but no catalog tool has been proven on Intel macOS.
 - **`vault` can be refused inside a container for an environmental reason.**
