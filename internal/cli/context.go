@@ -175,7 +175,13 @@ func (a *App) loadFallbackCatalog(f *Flags, src *catalogsrc.Catalog, loadErr err
 // One construction, at the one place that already knows both values. The Host
 // is load-bearing, not decorative: omitting it here is exactly the bug.
 func (rc *runContext) target() verifier.Target {
-	return verifier.Target{Host: rc.Host, AESHome: rc.App.Home}
+	tgt := verifier.Target{Host: rc.Host, AESHome: rc.App.Home}
+	if rc.Flags != nil {
+		// A dry run's probes must not write into the user's HOME (I6):
+		// the verifier points them at a private scratch HOME instead.
+		tgt.DryRun = rc.Flags.DryRun
+	}
+	return tgt
 }
 
 // request turns the --only/--exclude flags into a resolver Request.

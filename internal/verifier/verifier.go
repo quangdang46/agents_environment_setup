@@ -571,13 +571,26 @@ func lookPath(tgt Target, bin string) (string, error) { return LookPathIn(tgt, b
 func probeEnv(tgt Target) []string {
 	env := os.Environ()
 
-	// HOME first, and by REPLACEMENT rather than by append. A process launched
-	// as `env -i` or by a CI runner can have HOME present and empty, and
-	// appending a second HOME to os.Environ() leaves the child to pick one of
-	// two — which is how a probe ends up with an empty home despite the line
-	// that was supposed to give it one. Measured 2026-09-30: with HOME="",
-	// probeEnv returned both "HOME=" and "HOME=<the AES home>".
-	if os.Getenv("HOME") == "" {
+	// A dry-run verify probes under a private scratch HOME (see
+	// verifyInner): HOME and every XDG base directory point into the
+	// scratch, so a probe's cache/state writes land there and are
+	// removed with it. HOME is still always set and still names a
+	// directory no other local user can write to, which is the property
+	// the real-HOME rule below protects; what changes is only whose
+	// directory receives the probe's side effects.
+	if tgt.probeScratch != "" {
+		env = setEnv(env, "HOME", tgt.probeScratch)
+		env = setEnv(env, "XDG_CACHE_HOME", filepath.Join(tgt.probeScratch, "cache"))
+		env = setEnv(env, "XDG_STATE_HOME", filepath.Join(tgt.probeScratch, "state"))
+		env = setEnv(env, "XDG_CONFIG_HOME", filepath.Join(tgt.probeScratch, "config"))
+		env = setEnv(env, "XDG_DATA_HOME", filepath.Join(tgt.probeScratch, "data"))
+	} else if os.Getenv("HOME") == "" {
+		// HOME first, and by REPLACEMENT rather than by append. A process launched
+		// as `env -i` or by a CI runner can have HOME present and empty, and
+		// appending a second HOME to os.Environ() leaves the child to pick one of
+		// two — which is how a probe ends up with an empty home despite the line
+		// that was supposed to give it one. Measured 2026-09-30: with HOME="",
+		// probeEnv returned both "HOME=" and "HOME=<the AES home>".
 		if home := tgt.home(); home != "" {
 			env = setEnv(env, "HOME", home)
 		}
@@ -752,6 +765,21 @@ type Target struct {
 	// Empty means "use the user's home", which is the right default for a
 	// library caller and the wrong one for anything holding an App.
 	AESHome string
+	// DryRun marks a preview run: probes must not change anything in the
+	// user's HOME (invariant I6). A version probe is an ordinary command,
+	// and ordinary commands write cache and state directories on mere
+	// invocation — `vault version` creates ~/.cache/snowflake, `gh`
+	// writes ~/.local/state/gh/device-id — so a dry run that probed with
+	// the real HOME changed the filesystem it promised not to touch
+	// (measured 2026-12-11, retest round 3 D-1). In DryRun mode probes
+	// run with HOME pointed at a private scratch directory instead; see
+	// probeEnv.
+	DryRun bool
+
+	// probeScratch is the private HOME a DryRun verify probes under. It
+	// is created by verifyInner and removed when the verify returns;
+	// empty means probes see the user's real HOME.
+	probeScratch string
 }
 
 // Home returns AES_HOME, falling back to the user's home when the caller did
@@ -996,6 +1024,26 @@ func probeBinary(ctx context.Context, tgt Target, spec binarySpec, cands []strin
 
 func verifyInner(ctx context.Context, tgt Target, t *manifest.Tool) (Result, error) {
 	res := Result{Tool: t.Name, Status: StatusMissing}
+
+	// A dry run promises to change nothing, and a probe is an ordinary
+	// command that may write cache/state directories into HOME on mere
+	// invocation (`vault version` creates ~/.cache/snowflake). Point
+	// dry-run probes at a private scratch HOME so the promise holds for
+	// the probe's side effects too, not just aes's own writes. The
+	// scratch is an MkdirTemp directory — 0700, unpredictable name,
+	// created with O_EXCL — so it does not reopen the predictable-/tmp
+	// hazard probeEnv's real-HOME rule exists to close: HOME is always
+	// set, and no other local user can pre-create files inside it.
+	if tgt.DryRun && tgt.probeScratch == "" {
+		scratch, err := os.MkdirTemp("", "aes-probe-")
+		if err != nil {
+			res.Status = StatusUnknown
+			res.ProbeError = fmt.Sprintf("dry-run probe scratch: %v", err)
+			return res, nil
+		}
+		defer os.RemoveAll(scratch)
+		tgt.probeScratch = scratch
+	}
 
 	// verify.command is the primary binary; provides lists the rest. Every one
 	// of them must resolve, not just the first — a tool can ship a binary that

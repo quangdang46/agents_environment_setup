@@ -1009,7 +1009,7 @@ func setupOneInner(ctx context.Context, run *setupRun, a resolver.Action, onStar
 	// cache and can disagree with reality in either direction.
 	current, preSeen := run.pre[a.Tool]
 	if !preSeen {
-		current = verifier.VerifyIn(verifier.Target{Host: rc.Host, AESHome: app.Home}, tool)
+		current = verifier.VerifyIn(rc.target(), tool)
 	}
 	res.Version = current.Version
 	if current.Status == verifier.StatusOK {
@@ -1192,7 +1192,7 @@ func setupOneInner(ctx context.Context, run *setupRun, a resolver.Action, onStar
 	// 7: verify AGAIN. This gates the state write: a tool that installed but
 	// does not verify gets no state entry, because a state entry claiming
 	// success is exactly the drift doctor exists to clean up.
-	after := verifier.VerifyIn(verifier.Target{Host: rc.Host, AESHome: app.Home}, tool)
+	after := verifier.VerifyIn(rc.target(), tool)
 	if after.Status != verifier.StatusOK {
 		// A probe that ran and exited non-zero means the binary is BROKEN, not
 		// merely unreadable, and the difference decides what happens to the
