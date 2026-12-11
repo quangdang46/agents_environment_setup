@@ -438,6 +438,16 @@ const (
 	// none of them. An error, because "setup finished" is false in the
 	// only sense the user experiences.
 	driftEnvNotLinked driftKind = "env-not-linked"
+	// driftPartialInstall is the trace of a setup run that never
+	// finished: binaries aes installed into its own bin directory,
+	// while the run's finalization — the state record, env.sh — never
+	// landed (a SIGTERM mid-run is the measured shape). Its own kind,
+	// not env-not-linked: that kind means env.sh exists and wants
+	// linking (`aes env --write --link-shell`), while a partial
+	// install means the run itself wants finishing (`aes setup`), and
+	// a consumer deciding between the two remedies must be able to
+	// tell the states apart.
+	driftPartialInstall driftKind = "partial-install"
 )
 
 // finding is one line of `aes doctor` output.
@@ -507,8 +517,22 @@ func runDoctor(ctx context.Context, app *App, f *Flags, extra any, args []string
 		}
 	}()
 
+	// Partial-install traces, collected over the same scope the drift
+	// switch judges: a scoped doctor (bootstrap phase 6) must not
+	// report an interrupted run's leftovers outside its selection.
+	var aesBinTools, untrackedAESBin []string
 	for _, t := range supported {
 		r := report(t, st, rc.target())
+		// A binary resolving into AES's own bin directory is aes's
+		// doing — no other installer writes there — so it is evidence
+		// about aes runs, not about the user's own installs.
+		underAESBin := doctorPathUnderAESBin(app, r.Path)
+		if underAESBin {
+			aesBinTools = append(aesBinTools, r.Name)
+			if !r.Installed {
+				untrackedAESBin = append(untrackedAESBin, r.Name)
+			}
+		}
 		switch {
 		case r.Installed && verifier.Status(r.Status) == verifier.StatusMissing:
 			// The signature of drift: state remembers a tool whose binary
@@ -517,9 +541,12 @@ func runDoctor(ctx context.Context, app *App, f *Flags, extra any, args []string
 				"state records it as installed but the binary does not resolve; run: aes setup --force")
 		case r.Installed && verifier.Status(r.Status) == verifier.StatusStale:
 			add("warning", driftOutdated, r.Name, "installed but below the declared minimum")
-		case !r.Installed && verifier.Status(r.Status) == verifier.StatusOK:
+		case !r.Installed && verifier.Status(r.Status) == verifier.StatusOK && !underAESBin:
 			// Informational, not an error: a tool the user installed some
-			// other way is not a broken machine.
+			// other way is not a broken machine. The AES-bin case is
+			// excluded: aes put that binary there, so "not tracked" is
+			// a run that never finished recording it — the
+			// partial-install error below, not a shrug.
 			add("info", driftUnmanaged, r.Name, "present on this machine but not tracked by aes")
 		}
 		// Independent of the drift switch: a shadowed tool can be installed
@@ -539,6 +566,7 @@ func runDoctor(ctx context.Context, app *App, f *Flags, extra any, args []string
 			add("warning", driftUnknown, r.Name, msg)
 		}
 	}
+	addPartialInstallFindings(app, aesBinTools, untrackedAESBin, add)
 	addEnvFindings(app, rc, add)
 	addAliasFindings(app, rc, st, scope, add)
 
@@ -614,6 +642,86 @@ func addEnvFindings(app *App, rc *runContext, add func(string, driftKind, string
 
 }
 
+// addPartialInstallFindings reports the trace of a setup run that
+// never finished: binaries in AES's own bin directory whose run never
+// reached its finalization.
+//
+// Two gaps, one finding each — they are distinct facts with the same
+// remedy, and either can occur without the other:
+//
+//   - env.sh does not exist at all, while AES binaries do: the run
+//     installed tools and died before the env step, so a new terminal
+//     finds none of them.
+//   - state does not record a tool whose binary sits in the AES bin:
+//     the run died before the state save, so aes disowns its own
+//     install (and, before this check, doctor called it "unmanaged"
+//     info on a healthy machine).
+//
+// Both are errors. The machine carries aes's work without aes's
+// finishing steps, and "setup finished" is false. The remedy is
+// `aes setup`, which adopts the binaries it finds and completes the
+// steps the interrupted run skipped.
+//
+// A machine with no AES binaries gets neither finding: never having
+// run aes is not a partial install, and the PATH warning in
+// addEnvFindings already covers the fresh machine. The tool lists
+// are scoped by construction — runDoctor collects them over the
+// selection it judged — so a scoped doctor stays silent about
+// leftovers outside its scope.
+func addPartialInstallFindings(app *App, aesBinTools, untracked []string, add func(string, driftKind, string, string)) {
+	if len(aesBinTools) == 0 {
+		return
+	}
+	binDir := filepath.Join(app.Home, "bin")
+	envPath := filepath.Join(app.Home, "env.sh")
+	if _, err := os.Stat(envPath); os.IsNotExist(err) {
+		add("error", driftPartialInstall, "", fmt.Sprintf(
+			"an earlier setup run did not finish: %d tool(s) (%s) have binaries in %s but %s does not exist; run: aes setup",
+			len(aesBinTools), partialToolList(aesBinTools), binDir, envPath))
+	}
+	if len(untracked) > 0 {
+		add("error", driftPartialInstall, "", fmt.Sprintf(
+			"an earlier setup run did not finish: %d tool(s) (%s) have binaries in %s that aes state does not track; run: aes setup to adopt them and finish",
+			len(untracked), partialToolList(untracked), binDir))
+	}
+}
+
+// partialToolList names the tools in a partial-install finding,
+// capped: an interrupted full run can leave dozens of binaries, and
+// the finding's job is to name the remedy, not to recite the catalog.
+// The count in the message carries the total.
+func partialToolList(names []string) string {
+	const cap = 8
+	sorted := append([]string(nil), names...)
+	sort.Strings(sorted)
+	if len(sorted) <= cap {
+		return strings.Join(sorted, ", ")
+	}
+	return strings.Join(sorted[:cap], ", ") + fmt.Sprintf(", and %d more", len(sorted)-cap)
+}
+
+// doctorPathUnderAESBin reports whether p is a binary inside AES's
+// own bin directory. It mirrors verifier.pathUnderAESBin, which is
+// unexported: symlinks are resolved on both sides first (a relocated
+// or symlinked AES_HOME must still match), and containment is a Rel
+// test, never a string prefix — a prefix test would call
+// ~/.aes/bin-old ours.
+func doctorPathUnderAESBin(app *App, p string) bool {
+	if p == "" {
+		return false
+	}
+	binDir := filepath.Join(app.Home, "bin")
+	if resolved, err := filepath.EvalSymlinks(binDir); err == nil {
+		binDir = resolved
+	}
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		p = resolved
+	}
+	rel, err := filepath.Rel(binDir, p)
+	return err == nil && rel != "." && rel != ".." &&
+		!strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
 // addEnvLinkFindings reports the gap between "env.sh is written" and "a
 // new terminal can find the tools": env.sh on disk with the aes
 // ownership header, but no shell startup file carrying the aes block.
@@ -627,8 +735,10 @@ func addEnvLinkFindings(app *App, add func(string, driftKind, string, string)) {
 	envPath := filepath.Join(app.Home, "env.sh")
 	data, err := os.ReadFile(envPath)
 	if err != nil {
-		// No env.sh: nothing was ever written, so there is no link to
-		// be missing. The PATH finding above covers the fresh machine.
+		// No env.sh: there is no link to be missing. On a fresh
+		// machine the PATH finding above is the whole story; with
+		// AES binaries on disk, addPartialInstallFindings has
+		// already named the interrupted run this absence belongs to.
 		return
 	}
 	if !strings.HasPrefix(string(data), envgen.Header) {
