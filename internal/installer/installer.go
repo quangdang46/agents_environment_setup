@@ -97,6 +97,15 @@ type Action struct {
 	// the newest and restores nothing. Only --reinstall re-extracts the files.
 	// Without this field a forced run succeeds while repairing nothing.
 	Force bool
+	// BinaryMissing records that verification found no binary for
+	// this tool. It is distinct from Force: Force is the caller's
+	// repair decision (state drift, corrected under --force), while
+	// BinaryMissing is the observed fact. A package strategy needs
+	// the fact on its own, because dpkg may record the package as
+	// installed on a machine whose state never recorded the tool —
+	// the binary was deleted, `apt-get install -y` is a no-op, and
+	// only --reinstall restores the file (retest B-6).
+	BinaryMissing bool
 }
 
 // Installer installs one tool according to one strategy.

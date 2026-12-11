@@ -95,6 +95,9 @@ func buildPrivilegeBatch(ctx context.Context, app *App, rc *runContext, store *s
 			Host:   rc.Host,
 			Reason: a.Reason,
 			Force:  drifted,
+			// The batch prints what will run, so it carries the
+			// same repair evidence the install will act on.
+			BinaryMissing: seen && current.Status == verifier.StatusMissing,
 		}
 		var work installer.AptWork
 		var err error

@@ -685,7 +685,7 @@ func (p *PackageInstaller) installApt(ctx context.Context, a Action) error {
 	// one command and approves one command: the whole repair, in the order it
 	// has to happen. Splitting it into two privileged steps would ask the
 	// same person to approve the same repair twice.
-	if a.Force && !p.PrivilegeUnavailable {
+	if work.repair && !p.PrivilegeUnavailable {
 		restore, cleanup := p.aptArchiveRestore(ctx, owners)
 		defer cleanup()
 		if restore != "" {
@@ -803,8 +803,11 @@ func (p *PackageInstaller) installApt(ctx context.Context, a Action) error {
 //
 // The deadline is computed here, from the same package list the
 // command names, so the timeout and the command cannot disagree
-// about how much work the install is (see aptTimeoutFor).
-func (p *PackageInstaller) aptInstallCommand(ctx context.Context, a Action) (string, []string, time.Duration) {
+// about how much work the install is (see aptTimeoutFor). The
+// repair verdict is computed here too, from dpkg's own record, so
+// the command and the archive restore cannot disagree about
+// whether this is a re-extraction.
+func (p *PackageInstaller) aptInstallCommand(ctx context.Context, a Action) (string, []string, bool, time.Duration) {
 	pkg := a.Target.Package
 	base := aptEnvPrefix + "apt-get " + aptLockOption + " install -y"
 	// pkgs is every package the command names, in the order it names them:
@@ -824,7 +827,29 @@ func (p *PackageInstaller) aptInstallCommand(ctx context.Context, a Action) (str
 	// dpkg says which package owns it. Restoring files that were never lost
 	// is how a repair touches a machine it had no business touching.
 	owners := []string{}
-	if a.Force {
+
+	// A repair is a re-extraction, and two different facts call for
+	// one. Force is the caller's decision: state recorded the tool,
+	// the binary is gone, --force said correct it. BinaryMissing
+	// with the package still in dpkg's database is the same physical
+	// situation with no state record behind it — the binary was
+	// deleted out from under dpkg on a machine aes never recorded.
+	// A plain `apt-get install -y` is a no-op there ("already the
+	// newest version"), the install reports success, and
+	// verification still says missing: plain setup and --force both
+	// failed to converge in the retest (B-6). dpkg's own record is
+	// the evidence, so the decision reads it directly instead of
+	// trusting the state cache to have noticed.
+	repair := a.Force
+	if repair || a.BinaryMissing {
+		if owner := p.ownerPackage(ctx, a.Name); owner != "" {
+			owners = strings.Fields(owner)
+			repair = true
+		} else if a.BinaryMissing && p.dpkgPackageInstalled(ctx, pkg) {
+			repair = true
+		}
+	}
+	if repair {
 		base += " --reinstall"
 		// The owner of the binary goes alongside the named package, because
 		// --reinstall re-extracts the packages it is given and nothing else.
@@ -837,24 +862,36 @@ func (p *PackageInstaller) aptInstallCommand(ctx context.Context, a Action) (str
 		// (`postgresql-client-18` does).
 		//
 		// A FIRST install works for all three, because the named package
-		// pulls the owner in as a dependency. A FORCED REPAIR does not: the
+		// pulls the owner in as a dependency. A REPAIR does not: the
 		// reinstall restores the named package's own files, the binary the
 		// user lost lives in another package, and nothing puts it back. The
 		// repair then reports "installed but verification says missing" on a
 		// machine where the tool is still broken — the worst outcome,
 		// because it says the work was done.
-		if owner := p.ownerPackage(ctx, a.Name); owner != "" {
-			owners = strings.Fields(owner)
-			for _, o := range owners {
-				if o != pkg {
-					pkgs = append(pkgs, o)
-				}
+		for _, o := range owners {
+			if o != pkg {
+				pkgs = append(pkgs, o)
 			}
 		}
 	}
 	pkgs = append(pkgs, pkg)
 	base += " " + strings.Join(pkgs, " ")
-	return base, owners, aptTimeoutFor(len(pkgs))
+	return base, owners, repair, aptTimeoutFor(len(pkgs))
+}
+
+// dpkgPackageInstalled reports whether dpkg's database records pkg
+// as installed, whatever the filesystem currently holds. It is the
+// evidence that separates "first install" from "the package is
+// there but its files are not".
+func (p *PackageInstaller) dpkgPackageInstalled(ctx context.Context, pkg string) bool {
+	if pkg == "" {
+		return false
+	}
+	res, err := p.unprivileged()(ctx, "dpkg-query -W -f='${Status}' "+exec.ShellQuote(pkg))
+	if err != nil {
+		return false
+	}
+	return strings.Contains(res.Stdout, "install ok installed")
 }
 
 // aptUpdateCommand is the one index refresh a run performs.
@@ -1767,6 +1804,9 @@ type AptWork struct {
 	// that executes it share one budget. Zero (a hand-built
 	// AptWork in a test) falls back to the base apt timeout.
 	installTimeout time.Duration
+	// repair records that the install is a re-extraction (--reinstall)
+	// rather than a first install, so the archive restore runs.
+	repair bool
 	// legacyCleanup removes this tool's per-tool source files from
 	// the pre-dedupe naming, so a machine that ran the broken
 	// version converges instead of keeping a conflicting list.
@@ -1856,8 +1896,8 @@ type preparedAptSource struct {
 // It is idempotent within a run: a second call for the same tool
 // returns the same prepared source rather than fetching again.
 func (p *PackageInstaller) AptWorkFor(ctx context.Context, a Action) (AptWork, error) {
-	install, owners, timeout := p.aptInstallCommand(ctx, a)
-	work := AptWork{Tool: a.Tool, InstallCommand: install, owners: owners, installTimeout: timeout}
+	install, owners, repair, timeout := p.aptInstallCommand(ctx, a)
+	work := AptWork{Tool: a.Tool, InstallCommand: install, owners: owners, repair: repair, installTimeout: timeout}
 	src := a.Target.AptSource
 	if src == nil || strings.TrimSpace(src.KeyringURL) == "" {
 		return work, nil
@@ -1905,8 +1945,8 @@ func (p *PackageInstaller) AptWorkFor(ctx context.Context, a Action) (AptWork, e
 // destinations are real; only the temp sources are placeholders, and
 // nothing runs them.
 func (p *PackageInstaller) AptWorkPreview(ctx context.Context, a Action) AptWork {
-	install, _, timeout := p.aptInstallCommand(ctx, a)
-	work := AptWork{Tool: a.Tool, InstallCommand: install, installTimeout: timeout}
+	install, _, repair, timeout := p.aptInstallCommand(ctx, a)
+	work := AptWork{Tool: a.Tool, InstallCommand: install, repair: repair, installTimeout: timeout}
 	src := a.Target.AptSource
 	if src == nil || strings.TrimSpace(src.KeyringURL) == "" {
 		return work

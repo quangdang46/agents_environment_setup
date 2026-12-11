@@ -1123,6 +1123,10 @@ func setupOneInner(ctx context.Context, run *setupRun, a resolver.Action, onStar
 		// flag instead would reinstall every tool on the machine whenever
 		// anyone passed --force for one of them.
 		Force: drifted,
+		// The observed fact, independent of the state cache: dpkg
+		// may hold the package on a machine whose state never
+		// recorded the tool, and only the installer can ask dpkg.
+		BinaryMissing: current.Status == verifier.StatusMissing,
 	})
 	if installErr != nil {
 		var pe *exec.PrivilegeError
