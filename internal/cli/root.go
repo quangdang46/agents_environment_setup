@@ -386,11 +386,32 @@ var Version = "dev"
 // commands is the full command tree. Lifecycle commands are appended from
 // their own file so the tree stays readable and the split between the two
 // meanings lives next to the code that implements it.
+// scopeFlags are the verify/doctor scope spellings beyond the shared
+// --only/--exclude. They are command-specific because they name what
+// those two commands judge; on setup they would be meaningless.
+//
+// --all audits the whole applicable catalog. --default names the
+// platform's default setup selection explicitly — the scope a bare
+// verify already uses, spelled out for callers (bootstrap phase 6)
+// that must assert exactly the selection a setup run installed and
+// nothing a previous run tracked.
+type scopeFlags struct {
+	All     bool
+	Default bool
+}
+
+func registerScopeFlags(fs *flag.FlagSet) any {
+	f := &scopeFlags{}
+	fs.BoolVar(&f.All, "all", false, "verify/doctor: audit the whole applicable catalog")
+	fs.BoolVar(&f.Default, "default", false, "verify/doctor: judge the default setup selection")
+	return f
+}
+
 var commands = []*Command{
 	{Name: "setup", Summary: "install a complete, verified AI coding environment", Run: runSetup},
 	{Name: "list", Summary: "list catalog tools and their verified status", Run: runList},
-	{Name: "verify", Summary: "check tools without changing anything", Run: runVerify},
-	{Name: "doctor", Summary: "report environment health and drift", Run: runDoctor},
+	{Name: "verify", Summary: "check tools without changing anything", Register: registerScopeFlags, Run: runVerify},
+	{Name: "doctor", Summary: "report environment health and drift", Register: registerScopeFlags, Run: runDoctor},
 	{
 		Name:     "env",
 		Summary:  "print or write the environment file",
@@ -596,20 +617,18 @@ func (a *App) tty() bool {
 	return IsTerminal(os.Stdin)
 }
 
-// IsTerminal reports whether f is an interactive terminal.
+// IsTerminal reports whether f is an interactive terminal, by the
+// kernel's answer (platform.IsTerminal: TCGETS/TIOCGETA ioctl).
 //
-// It checks for a character device rather than running a shell command:
-// `command -v tmux` on a configured zsh returns an *alias* for a plugin
-// wrapper, which is not evidence that a binary exists.
+// It delegates rather than re-deriving: this package once kept its
+// own ModeCharDevice check, which counts /dev/null as a terminal,
+// so `aes setup --yes </dev/null` installed for real instead of
+// refusing with exit 2 — while the platform test for the correct
+// check stayed green, because the CLI path never called it (retest
+// C-3). One computation, in the platform package, or the two drift
+// again.
 func IsTerminal(f *os.File) bool {
-	if f == nil {
-		return false
-	}
-	info, err := f.Stat()
-	if err != nil {
-		return false
-	}
-	return info.Mode()&os.ModeCharDevice != 0
+	return platform.IsTerminal(f)
 }
 
 func (a *App) writeHelp(w io.Writer) {
@@ -628,6 +647,8 @@ func (a *App) writeHelp(w io.Writer) {
 	fmt.Fprintf(w, "  --force            repair state that disagrees with reality\n")
 	fmt.Fprintf(w, "  --only <tool>      resolve only this tool (repeatable)\n")
 	fmt.Fprintf(w, "  --exclude <tool>   skip this tool (repeatable)\n")
+	fmt.Fprintf(w, "  --all              verify/doctor: audit the whole applicable catalog\n")
+	fmt.Fprintf(w, "  --default          verify/doctor: judge the default setup selection\n")
 	fmt.Fprintf(w, "  --allow-unproven  proceed with tools proven only on another platform\n")
 	fmt.Fprintf(w, "  --verbose          more detail\n")
 	fmt.Fprintf(w, "  --quiet            suppress progress output on stderr\n")

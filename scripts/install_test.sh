@@ -387,12 +387,23 @@ echo
 echo "13. lock, relative prefix, DEST-is-directory, TMPDIR fallback, HOME unset"
 PREFIX="$WORK/locked"
 mkdir -p "$PREFIX/.bootstrap.lock"
-printf '4242\n' > "$PREFIX/.bootstrap.lock/pid"
+printf '%s\n' "$$" > "$PREFIX/.bootstrap.lock/pid"
 run_rc sh "$INSTALL_SH" --base-url "file://$SERVE" --version test --prefix "$PREFIX"
 if [ "$RC" = "1" ]; then case "$OUT" in *"already running"*) ok "held lock refuses a second bootstrap" ;; *) bad "held lock refuses a second bootstrap" "$OUT" ;; esac; else bad "held lock refuses a second bootstrap" "exit $RC: $OUT"; fi
 rm -rf "$PREFIX/.bootstrap.lock"
 run_rc sh "$INSTALL_SH" --base-url "file://$SERVE" --version test --prefix "$PREFIX"
 if [ "$RC" = "0" ] && [ -x "$PREFIX/bin/aes" ]; then ok "bootstrap proceeds once the lock is gone"; else bad "bootstrap proceeds once the lock is gone" "exit $RC: $OUT"; fi
+
+# A lock whose holder died without cleanup (hard kill) is reclaimed,
+# not a manual chore: the resume command is the whole recovery (C-1).
+PREFIX="$WORK/stale-lock"
+mkdir -p "$PREFIX/.bootstrap.lock"
+sleep 0.1 & _dead=$!
+wait "$_dead" 2>/dev/null
+printf '%s\n' "$_dead" > "$PREFIX/.bootstrap.lock/pid"
+run_rc sh "$INSTALL_SH" --base-url "file://$SERVE" --version test --prefix "$PREFIX"
+if [ "$RC" = "0" ] && [ -x "$PREFIX/bin/aes" ]; then case "$OUT" in *"reclaimed a stale bootstrap lock"*) ok "stale lock with a dead pid is reclaimed" ;; *) bad "stale lock with a dead pid is reclaimed" "$OUT" ;; esac; else bad "stale lock with a dead pid is reclaimed" "exit $RC: $OUT"; fi
+if [ ! -e "$PREFIX/.bootstrap.lock" ]; then ok "reclaimed lock is cleaned up after success"; else bad "reclaimed lock is cleaned up after success" "lock remains"; fi
 
 RC=0; OUT=$(cd "$WORK" && sh "$INSTALL_SH" --base-url "file://$SERVE" --version test --prefix relp 2>&1) || RC=$?
 # The hint must name the physical directory the binary landed in. $WORK is
@@ -535,6 +546,16 @@ if grep -q 'verify args: verify --only jq' "$FAKE_LOG"; then ok "phase 6 verifie
 if grep -q 'doctor args: doctor --only jq' "$FAKE_LOG"; then ok "phase 6 doctors the installed selection scoped"; else bad "phase 6 doctors the installed selection scoped" "$(cat "$FAKE_LOG")"; fi
 if grep -q 'sudo called' "$FAKE_LOG"; then bad "bootstrap itself never calls sudo" "$(cat "$FAKE_LOG")"; else ok "bootstrap itself never calls sudo"; fi
 case "$OUT" in *"Done — your AI coding environment is ready"*) ok "--yes prints the plain-language done summary" ;; *) bad "--yes prints the plain-language done summary" "$OUT" ;; esac
+
+# A bare one-liner (no --only/--exclude) asserts the default selection
+# explicitly: phase 6 must name --default so a bare doctor's tracked
+# widening cannot fail this run for a previous run's drift (C-2).
+FAKE_LOG="$WORK/fake-default.log"; : > "$FAKE_LOG"
+PREFIX="$WORK/chain-default"
+RC=0; OUT=$(FAKE_LOG="$FAKE_LOG" FAKE_SETUP_RC=0 PATH="$FAKESUDO:$PATH" sh "$INSTALL_SH" --base-url "file://$FAKESRV" --version test --prefix "$PREFIX" --non-interactive 2>&1) || RC=$?
+if [ "$RC" = "0" ]; then ok "bare chain exits 0"; else bad "bare chain exits 0" "exit $RC: $OUT"; fi
+if grep -q 'verify args: verify --default' "$FAKE_LOG"; then ok "phase 6 verifies the default selection explicitly"; else bad "phase 6 verifies the default selection explicitly" "$(cat "$FAKE_LOG")"; fi
+if grep -q 'doctor args: doctor --default' "$FAKE_LOG"; then ok "phase 6 doctors the default selection explicitly"; else bad "phase 6 doctors the default selection explicitly" "$(cat "$FAKE_LOG")"; fi
 
 FAKE_LOG="$WORK/fake-ni.log"; : > "$FAKE_LOG"
 PREFIX="$WORK/chain-ni"

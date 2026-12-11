@@ -919,7 +919,7 @@ const dpkgRepairCommand = "env DEBIAN_FRONTEND=noninteractive dpkg --configure -
 // lock timeout as every other apt command aes runs.
 const dpkgFixBrokenCommand = aptEnvPrefix + "apt-get " + aptLockOption + " install -y --fix-broken"
 
-// DpkgRepairCommands is the full dpkg repair sequence, in execution
+// DpkgRepairCommands is the base dpkg repair sequence, in execution
 // order, spelled without sudo: configure everything half-configured,
 // then let apt fix whatever dependency state remains.
 //
@@ -930,8 +930,127 @@ const dpkgFixBrokenCommand = aptEnvPrefix + "apt-get " + aptLockOption + " insta
 // been printed (I14). The second command runs only when the first
 // fails or still reports broken state; printing both is what makes
 // running either of them authorized.
+//
+// The base sequence is not the whole repair when dpkg carries
+// reinst-required packages: DpkgRepairPlan prepends a reinstall per
+// such package (see reinstRequiredPackages).
 func DpkgRepairCommands() []string {
 	return []string{dpkgRepairCommand, dpkgFixBrokenCommand}
+}
+
+// dpkgReinstallCommand reinstalls one package by name: the repair
+// for a reinst-required (iHR) package, whose files dpkg no longer
+// trusts. One package per command, deliberately: measured on the
+// retest's iHR state, a combined reinstall that also pulled a NEW
+// package died on apt's "Internal Error, No file name for
+// golang-1.22-go:amd64", while reinstalling the single
+// reinst-required package cleaned dpkg immediately.
+func dpkgReinstallCommand(pkg string) string {
+	return aptEnvPrefix + "apt-get " + aptLockOption + " install -y --reinstall " + pkg
+}
+
+// dpkgQueryReinstCommand lists every package with its status
+// abbreviation. The abbreviation's third character is dpkg's error
+// flag: R means reinst-required — the state a dpkg killed mid-unpack
+// leaves behind (iHR: desired install, half-configured, R).
+const dpkgQueryReinstCommand = "dpkg-query -W -f='${db:Status-Abbrev} ${Package}\\n'"
+
+// parseReinstRequiredQuery extracts reinst-required package names
+// from dpkg-query status-abbreviation output. Names are filtered to
+// shell-safe words and deduplicated: they are spelled into a
+// privileged command, so a name dpkg would never print must not
+// reach the shell.
+func parseReinstRequiredQuery(out string) []string {
+	var pkgs []string
+	seen := map[string]bool{}
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		abbrev, pkg := fields[0], fields[1]
+		if len(abbrev) < 3 || abbrev[2] != 'R' {
+			continue
+		}
+		if seen[pkg] || !shellSafeWord.MatchString(pkg) {
+			continue
+		}
+		seen[pkg] = true
+		pkgs = append(pkgs, pkg)
+	}
+	sort.Strings(pkgs)
+	return pkgs
+}
+
+// parseReinstRequiredAudit extracts reinst-required package names
+// from `dpkg --audit` output: the "in a mess … must be reinstalled"
+// section lists one package per indented line. It is the fallback
+// when dpkg-query itself cannot answer.
+func parseReinstRequiredAudit(out string) []string {
+	var pkgs []string
+	seen := map[string]bool{}
+	inSection := false
+	for _, line := range strings.Split(out, "\n") {
+		lower := strings.ToLower(line)
+		if strings.Contains(lower, "in a mess") || strings.Contains(lower, "must be reinstalled") {
+			inSection = true
+			continue
+		}
+		if !inSection {
+			continue
+		}
+		if strings.TrimSpace(line) == "" {
+			if len(pkgs) > 0 {
+				break
+			}
+			continue
+		}
+		if !strings.HasPrefix(line, " ") && !strings.HasPrefix(line, "\t") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		pkg := fields[0]
+		if seen[pkg] || !shellSafeWord.MatchString(pkg) {
+			continue
+		}
+		seen[pkg] = true
+		pkgs = append(pkgs, pkg)
+	}
+	sort.Strings(pkgs)
+	return pkgs
+}
+
+// reinstRequiredPackages names the packages dpkg flags
+// reinst-required. dpkg-query answers first; when it errors without
+// naming any, the audit's own section is the fallback. Detection
+// needs no privilege.
+func (p *PackageInstaller) reinstRequiredPackages(ctx context.Context) []string {
+	res, err := p.unprivileged()(ctx, dpkgQueryReinstCommand)
+	if pkgs := parseReinstRequiredQuery(res.Stdout); len(pkgs) > 0 {
+		return pkgs
+	}
+	if err == nil {
+		return nil
+	}
+	res, _ = p.unprivileged()(ctx, "dpkg --audit")
+	return parseReinstRequiredAudit(res.Stdout + "\n" + res.Stderr)
+}
+
+// DpkgRepairPlan is the full repair sequence for the dpkg state as
+// it stands now: one reinstall per reinst-required package, then
+// the base configure/fix-broken sequence. The CLI's privilege batch
+// prints this plan before asking for sudo (I14), and RepairDpkg
+// executes it — one computation, so the printed repair and the run
+// repair cannot disagree about the reinstalls.
+func (p *PackageInstaller) DpkgRepairPlan(ctx context.Context) []string {
+	cmds := make([]string, 0, 4)
+	for _, pkg := range p.reinstRequiredPackages(ctx) {
+		cmds = append(cmds, dpkgReinstallCommand(pkg))
+	}
+	return append(cmds, DpkgRepairCommands()...)
 }
 
 // dpkgInterruptedNeedles are output fragments that mark dpkg state as
@@ -945,6 +1064,17 @@ var dpkgInterruptedNeedles = []string{
 	"dpkg --configure -a",
 	"half-configured",
 	"is not configured yet",
+	// The reinst-required family: a dpkg killed mid-unpack leaves
+	// packages flagged R, apt then refuses with its internal error,
+	// and configure reports the dependency it cannot satisfy. All
+	// three spellings mean "repair before retrying" (retest C-4).
+	"reinst-required",
+	"must be reinstalled",
+	"in a mess",
+	"no file name for",
+	"internal error",
+	"not fully installed",
+	"dependency problems prevent configuration",
 }
 
 // dpkgInterruptedOutput reports whether output describes interrupted
@@ -1137,52 +1267,89 @@ func (p *PackageInstaller) DpkgNeedsRepair(ctx context.Context) bool {
 	return err != nil && dpkgInterruptedOutput(err.Error())
 }
 
-// RepairDpkg runs the dpkg repair sequence (see DpkgRepairCommands)
-// as privileged commands: configure everything half-configured, and
-// when that fails or still reports broken state, let apt fix the
-// remaining dependency state with --fix-broken.
+// RepairDpkg runs the dpkg repair plan (see DpkgRepairPlan) as
+// privileged commands: reinstall each reinst-required package, then
+// configure everything half-configured, and when that fails or
+// still reports broken state, let apt fix the remaining dependency
+// state with --fix-broken.
 //
-// Configure alone is not always the whole repair: an interrupted
-// transaction can leave a package whose dependencies were never
-// satisfied, and `dpkg --configure -a` reports that package and
-// stops. --fix-broken is apt's own resolver for exactly that state.
-// Running it only when configure did not finish cleanly keeps the
-// common case — a plain half-configured package — to the one
-// command that fixes it.
+// The reinstalls come first because configure cannot pass a
+// reinst-required package: dpkg killed mid-unpack leaves the
+// package flagged R and its dependents unconfigurable ("Package
+// golang-1.22-src is not installed"), and --fix-broken dies on the
+// same state with apt's internal error. Reinstalling the flagged
+// package is the one move that clears it (retest C-4).
+//
+// Configure alone is not always the whole repair either: an
+// interrupted transaction can leave a package whose dependencies
+// were never satisfied, and `dpkg --configure -a` reports that
+// package and stops. --fix-broken is apt's own resolver for exactly
+// that state. Running it only when configure did not finish cleanly
+// keeps the common case — a plain half-configured package — to the
+// one command that fixes it.
 func (p *PackageInstaller) RepairDpkg(ctx context.Context, manual string) error {
-	cmds := DpkgRepairCommands()
-	// Print before running (I14). The batch preamble prints these
-	// commands up front when repair is known to be needed, but a
+	plan := p.DpkgRepairPlan(ctx)
+	reinstalls := plan[:len(plan)-2]
+	configureCmd, fixBrokenCmd := plan[len(plan)-2], plan[len(plan)-1]
+	// Print before running (I14). The batch preamble prints the
+	// plan up front when repair is known to be needed, but a
 	// mid-run repair is contingent work the batch could not list —
 	// the timeout that made it necessary had not happened yet. The
 	// print therefore happens here, at the moment of execution, so
 	// no repair command ever runs unprinted; in the preamble case
 	// the line repeats what the batch already showed, which is the
 	// honest record of what ran.
-	p.printRepairCommand(cmds[0])
-	res, err := p.runPrivilegedStepT(ctx, cmds[0], manual, aptBaseTimeout)
+	var reinstallErr error
+	var reinstallDetail string
+	for _, cmd := range reinstalls {
+		p.printRepairCommand(cmd)
+		res, err := p.runPrivilegedStepT(ctx, cmd, manual, aptBaseTimeout)
+		if err != nil {
+			if _, ok := err.(*exec.PrivilegeError); ok {
+				return err
+			}
+			if reinstallErr == nil {
+				reinstallErr = err
+				reinstallDetail = aptFailureDetail(res)
+			}
+		}
+	}
+	p.printRepairCommand(configureCmd)
+	res, err := p.runPrivilegedStepT(ctx, configureCmd, manual, aptBaseTimeout)
 	if err != nil {
 		if _, ok := err.(*exec.PrivilegeError); ok {
 			return err
 		}
 	} else if !dpkgInterruptedOutput(res.Stdout + "\n" + res.Stderr) {
-		return nil
+		// Configure is clean. A failed reinstall that configure
+		// nevertheless absorbed is not a failed repair — the audit
+		// is the verdict, and a clean audit means dpkg converged.
+		if reinstallErr == nil || !p.DpkgNeedsRepair(ctx) {
+			return nil
+		}
 	}
 	// Configure failed, or succeeded while still reporting broken
 	// state: finish the repair with apt's resolver.
 	configureErr := err
 	configureDetail := aptFailureDetail(res)
-	p.printRepairCommand(cmds[1])
-	res, err = p.runPrivilegedStepT(ctx, cmds[1], manual, aptBaseTimeout)
+	p.printRepairCommand(fixBrokenCmd)
+	res, err = p.runPrivilegedStepT(ctx, fixBrokenCmd, manual, aptBaseTimeout)
 	if err != nil {
 		if _, ok := err.(*exec.PrivilegeError); ok {
 			return err
 		}
-		if configureErr != nil {
-			return fmt.Errorf("dpkg --configure -a: %w%s; apt-get install --fix-broken: %v%s",
-				configureErr, configureDetail, err, aptFailureDetail(res))
+		var parts []string
+		if reinstallErr != nil {
+			parts = append(parts, fmt.Sprintf("reinstall reinst-required packages: %v%s", reinstallErr, reinstallDetail))
 		}
-		return fmt.Errorf("apt-get install --fix-broken: %w%s", err, aptFailureDetail(res))
+		if configureErr != nil {
+			parts = append(parts, fmt.Sprintf("dpkg --configure -a: %v%s", configureErr, configureDetail))
+		}
+		parts = append(parts, fmt.Sprintf("apt-get install --fix-broken: %v%s", err, aptFailureDetail(res)))
+		return errors.New(strings.Join(parts, "; "))
+	}
+	if p.DpkgNeedsRepair(ctx) {
+		return errors.New("dpkg repair did not converge: dpkg --audit still reports broken state after the repair sequence")
 	}
 	return nil
 }

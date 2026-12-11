@@ -213,10 +213,11 @@ func TestVerifyScopedOnlyIgnoresOutOfScopeFailure(t *testing.T) {
 		t.Fatalf("setup exit %d\n%s", got, h.stderr.String())
 	}
 
-	// Unscoped: broken is missing, so verify fails.
+	// Bare: broken is in the default selection and missing, so
+	// verify fails.
 	h.stdout.Reset()
 	if code := h.app.Run([]string{"verify", "--json"}); code != ExitVerifyFailed {
-		t.Fatalf("unscoped verify exit %d, want %d", code, ExitVerifyFailed)
+		t.Fatalf("bare verify exit %d, want %d", code, ExitVerifyFailed)
 	}
 
 	// Scoped to demo: the same machine verifies clean.
@@ -284,9 +285,10 @@ func TestDoctorScopedIgnoresOutOfScopeDrift(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Bare doctor judges tracked tools, so broken's drift fails it.
 	h.stdout.Reset()
 	if code := h.app.Run([]string{"doctor", "--json"}); code != ExitVerifyFailed {
-		t.Fatalf("unscoped doctor exit %d, want %d (broken drifted)", code, ExitVerifyFailed)
+		t.Fatalf("bare doctor exit %d, want %d (broken drifted)", code, ExitVerifyFailed)
 	}
 
 	h.stdout.Reset()

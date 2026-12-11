@@ -42,9 +42,12 @@ type listOutput struct {
 	// consumer never has to parse prose to learn the catalog it got
 	// was not the catalog it asked for.
 	CatalogNote string `json:"catalog_note,omitempty"`
-	// Scoped reports that --only/--exclude (or positional names) narrowed
-	// the run to a selection. Scope names the tools actually verified,
-	// so a scoped exit 0 cannot be mistaken for a whole-catalog one.
+	// Scoped reports that the run judged a selection rather than the
+	// whole catalog: the default setup selection (bare verify),
+	// --only/--exclude, --default, or positional names. Scope names
+	// the tools actually verified, so a scoped exit 0 cannot be
+	// mistaken for a whole-catalog one; under --all Scoped is false
+	// and Scope still names every tool judged.
 	Scoped bool          `json:"scoped,omitempty"`
 	Scope  []string      `json:"scope,omitempty"`
 	Error  *errorPayload `json:"error,omitempty"`
@@ -221,9 +224,28 @@ func openState(app *App) (*state.Store, error) {
 	return state.Open(filepath.Join(app.Home, "state.json"))
 }
 
+// toolScope is the resolved tool set verify and doctor judge, with
+// how the scope was named. The naming matters beyond the set itself:
+// doctor's bare scope additionally judges tracked tools (drift is
+// only meaningful for tools aes recorded), while an explicit scope
+// asserts exactly what was named — bootstrap phase 6 depends on the
+// explicit form never widening.
+type toolScope struct {
+	Tools []*manifest.Tool
+	// Scoped is false only under --all: every other spelling judges
+	// a selection, including the bare default.
+	Scoped bool
+	// Explicit records that the caller named the scope (positional
+	// names, --only/--exclude, or --default), as opposed to the bare
+	// default. Doctor widens only the bare form.
+	Explicit bool
+	// All records the whole-catalog audit spelling.
+	All bool
+}
+
 // scopedTools resolves the tool set verify and doctor operate on.
 //
-// Three ways to name a scope, one meaning each:
+// The spellings, one meaning each:
 //
 //   - positional names: exactly those tools (the historical verify
 //     behaviour), minus any --exclude names;
@@ -231,48 +253,75 @@ func openState(app *App) (*state.Store, error) {
 //     plus their dependencies, or the default set minus exclusions.
 //     Bootstrap phase 6 asserts exactly what the setup run installed,
 //     and the two must agree on what "the selection" is;
-//   - neither: the whole applicable catalog, unscoped.
+//   - --default: the platform's default setup selection, named
+//     explicitly (phase 6's spelling when setup ran bare);
+//   - --all: the whole applicable catalog, the audit spelling;
+//   - neither: the platform's default setup selection — what
+//     `aes setup` with no flags installs on this host. Verify is the
+//     gate on the environment setup promises, so its bare scope is
+//     that promise, not every manifest in the catalog: tools setup
+//     correctly does not install here (unproven on this platform,
+//     default:false, tested:false) are not missing, they are out of
+//     scope. Judging the whole catalog by default made the
+//     one-command exit 6 on a machine where setup had installed
+//     its entire selection perfectly (retest C-2).
 //
-// Naming a tool positionally AND with --only is a usage error: two
-// spellings of the scope in one invocation is how a CI gate ends up
-// asserting less than its author thinks. Excluding a positionally named
-// tool is the same contradiction setup rejects.
-func scopedTools(rc *runContext, args []string) ([]*manifest.Tool, bool, error) {
+// Combining spellings is a usage error: two ways to name the scope in
+// one invocation is how a CI gate ends up asserting less than its
+// author thinks. Excluding a positionally named tool is the same
+// contradiction setup rejects.
+func scopedTools(rc *runContext, extra any, args []string) (toolScope, error) {
 	var only, exclude []string
 	if rc.Flags != nil {
 		only, exclude = rc.Flags.Only, rc.Flags.Exclude
 	}
-	if len(args) > 0 && len(only) > 0 {
-		return nil, false, usagef("tool names and --only both given; pick one way to name the scope")
+	sf, _ := extra.(*scopeFlags)
+	if sf == nil {
+		sf = &scopeFlags{}
 	}
-	if len(args) == 0 && len(only) == 0 && len(exclude) == 0 {
+	if sf.All && sf.Default {
+		return toolScope{}, usagef("--all and --default both given; pick one way to name the scope")
+	}
+	if sf.All && (len(args) > 0 || len(only) > 0 || len(exclude) > 0) {
+		return toolScope{}, usagef("--all audits the whole catalog and cannot be combined with tool names, --only, or --exclude")
+	}
+	if sf.Default && (len(args) > 0 || len(only) > 0 || len(exclude) > 0) {
+		return toolScope{}, usagef("--default names the default selection and cannot be combined with tool names, --only, or --exclude")
+	}
+	if len(args) > 0 && len(only) > 0 {
+		return toolScope{}, usagef("tool names and --only both given; pick one way to name the scope")
+	}
+	if sf.All {
 		tools, err := applicable(rc.Catalog, rc.Host, nil)
-		return tools, false, err
+		return toolScope{Tools: tools, All: true}, err
 	}
 	if len(args) > 0 {
 		tools, err := applicable(rc.Catalog, rc.Host, args)
 		if err != nil {
-			return nil, false, err
+			return toolScope{}, err
 		}
 		excluded := make(map[string]bool, len(exclude))
 		for _, name := range exclude {
 			if _, ok := rc.Catalog.ByName(name); !ok {
-				return nil, false, usagef("no tool named %q", name)
+				return toolScope{}, usagef("no tool named %q", name)
 			}
 			excluded[name] = true
 		}
 		out := make([]*manifest.Tool, 0, len(tools))
 		for _, t := range tools {
 			if excluded[t.Name] {
-				return nil, false, usagef("tool %q is both named and excluded", t.Name)
+				return toolScope{}, usagef("tool %q is both named and excluded", t.Name)
 			}
 			out = append(out, t)
 		}
-		return out, true, nil
+		return toolScope{Tools: out, Scoped: true, Explicit: true}, nil
 	}
+	// --only/--exclude, --default, and the bare form all resolve
+	// through the same selection setup uses: rc.actions() with no
+	// Only is the default selection, proven-filtered for this host.
 	actions, err := rc.actions()
 	if err != nil {
-		return nil, false, err
+		return toolScope{}, err
 	}
 	out := make([]*manifest.Tool, 0, len(actions))
 	for _, a := range actions {
@@ -280,7 +329,7 @@ func scopedTools(rc *runContext, args []string) ([]*manifest.Tool, bool, error) 
 			out = append(out, t)
 		}
 	}
-	return out, true, nil
+	return toolScope{Tools: out, Scoped: true, Explicit: sf.Default || len(only) > 0 || len(exclude) > 0}, nil
 }
 
 // toolNames names a resolved tool set for JSON scope reporting.
@@ -389,10 +438,11 @@ func runVerify(ctx context.Context, app *App, f *Flags, extra any, args []string
 	if err != nil {
 		return err
 	}
-	tools, scoped, err := scopedTools(rc, args)
+	scope, err := scopedTools(rc, extra, args)
 	if err != nil {
 		return err
 	}
+	tools, scoped := scope.Tools, scope.Scoped
 
 	// Every directory the tools under test may have been installed into goes
 	// on PATH, not only $AES_HOME/bin.
@@ -430,10 +480,7 @@ func runVerify(ctx context.Context, app *App, f *Flags, extra any, args []string
 	}
 
 	if f.JSON {
-		out := listOutput{Tools: rows, Catalog: rc.CatalogSource, CatalogNote: rc.CatalogNote, Scoped: scoped}
-		if scoped {
-			out.Scope = toolNames(tools)
-		}
+		out := listOutput{Tools: rows, Catalog: rc.CatalogSource, CatalogNote: rc.CatalogNote, Scoped: scoped, Scope: toolNames(tools)}
 		if len(failure.Missing) > 0 || len(failure.Stale) > 0 {
 			// The error travels inside the document, not after it: stdout
 			// must stay a single parseable value, and a CI consumer needs
@@ -573,48 +620,96 @@ func runDoctor(ctx context.Context, app *App, f *Flags, extra any, args []string
 		}
 	}
 
-	// Doctor verifies the whole catalog by default, or one selection
-	// under --only/--exclude/names (bootstrap phase 6). Either way it
-	// needs the same strategy directories on PATH that verify
-	// reconstructs — without them it reports go/npm/cargo tools as
-	// missing on a healthy machine, and its drift findings would be
-	// about doctor's own search path.
-	supported, scoped, err := scopedTools(rc, args)
+	// Doctor judges the same scopes verify does, with one widening
+	// on the bare form: drift is a disagreement between state and
+	// reality, so a tool aes recorded installing is doctor's
+	// business even when it is outside the default selection (an
+	// explicit `setup --only pi` must not become invisible to the
+	// bare doctor). An explicit scope (--only/--exclude/names/
+	// --default, bootstrap phase 6) asserts exactly what was named
+	// and never widens; --all judges the whole catalog.
+	//
+	// Either way doctor needs the same strategy directories on PATH
+	// that verify reconstructs — without them it reports
+	// go/npm/cargo tools as missing on a healthy machine, and its
+	// drift findings would be about doctor's own search path.
+	ts, err := scopedTools(rc, extra, args)
 	if err != nil {
 		return err
 	}
-	rep.Scoped = scoped
+	supported := ts.Tools
+	rep.Scoped = ts.Scoped
+	if !ts.Explicit && !ts.All {
+		// Bare doctor: default selection plus every tracked
+		// applicable tool, in catalog order after the selection.
+		inScope := make(map[string]bool, len(supported))
+		for _, t := range supported {
+			inScope[t.Name] = true
+		}
+		for _, t := range rc.Catalog.All() {
+			if inScope[t.Name] || !rc.Host.Supports(t) {
+				continue
+			}
+			if _, tracked := st.Get(t.Name); tracked {
+				supported = append(supported, t)
+			}
+		}
+	}
+	rep.Scope = toolNames(supported)
+	// Alias findings follow the explicit scope only. On the bare and
+	// --all forms doctor reports on the machine, and an alias
+	// shadowing any verified tool is a machine fact worth a warning
+	// whether or not the tool is in the default selection.
 	var scope map[string]bool
-	if scoped {
-		rep.Scope = toolNames(supported)
+	if ts.Explicit {
 		scope = make(map[string]bool, len(supported))
 		for _, name := range rep.Scope {
 			scope[name] = true
 		}
 	}
-	restores := binOnPathForStrategies(app, strategiesOf(rc, supported))
+	// The partial-install scan covers every applicable tool on the
+	// bare and --all forms: an interrupted run's leftovers are a
+	// fact about the machine, not about the selection, and a bare
+	// doctor that only looked inside the default selection would
+	// call an interrupted `--only` run healthy. An explicit scope
+	// keeps the scan inside what was named (phase 6 asserts its
+	// selection, not the machine's whole history).
+	scanTools := supported
+	if !ts.Explicit {
+		all, err := applicable(rc.Catalog, rc.Host, nil)
+		if err != nil {
+			return err
+		}
+		scanTools = all
+	}
+	restores := binOnPathForStrategies(app, strategiesOf(rc, scanTools))
 	defer func() {
 		for i := len(restores) - 1; i >= 0; i-- {
 			restores[i]()
 		}
 	}()
+	reports := make(map[string]toolReport, len(scanTools))
+	for _, t := range scanTools {
+		reports[t.Name] = report(t, st, rc.target())
+	}
 
-	// Partial-install traces, collected over the same scope the drift
-	// switch judges: a scoped doctor (bootstrap phase 6) must not
-	// report an interrupted run's leftovers outside its selection.
 	var aesBinTools, untrackedAESBin []string
-	for _, t := range supported {
-		r := report(t, st, rc.target())
-		// A binary resolving into AES's own bin directory is aes's
-		// doing — no other installer writes there — so it is evidence
-		// about aes runs, not about the user's own installs.
-		underAESBin := doctorPathUnderAESBin(app, r.Path)
-		if underAESBin {
+	for _, t := range scanTools {
+		r := reports[t.Name]
+		if doctorPathUnderAESBin(app, r.Path) {
 			aesBinTools = append(aesBinTools, r.Name)
 			if !r.Installed {
 				untrackedAESBin = append(untrackedAESBin, r.Name)
 			}
 		}
+	}
+	for _, t := range supported {
+		r := reports[t.Name]
+		// A binary resolving into AES's own bin directory is aes's
+		// doing — no other installer writes there — so it is evidence
+		// about aes runs, not about the user's own installs. The
+		// partial-install collection above already recorded it.
+		underAESBin := doctorPathUnderAESBin(app, r.Path)
 		switch {
 		case r.Installed && verifier.Status(r.Status) == verifier.StatusMissing:
 			// The signature of drift: state remembers a tool whose binary
@@ -675,6 +770,27 @@ func runDoctor(ctx context.Context, app *App, f *Flags, extra any, args []string
 			if r.Installed && verifier.Status(c.Status) == verifier.StatusStale {
 				add("warning", driftOutdated, r.Name,
 					fmt.Sprintf("companion %s is installed but below its declared minimum", c.Name))
+			}
+		}
+	}
+	// On the bare and --all forms, present-but-untracked tools
+	// outside the judged scope still earn their unmanaged info:
+	// doctor reports the machine's health, and a tool the user
+	// installed another way is part of that picture. It is info,
+	// never an error — the gate stays the judged scope. An explicit
+	// scope asserts its selection and stays silent about the rest.
+	if !ts.Explicit {
+		judged := make(map[string]bool, len(supported))
+		for _, t := range supported {
+			judged[t.Name] = true
+		}
+		for _, t := range scanTools {
+			if judged[t.Name] {
+				continue
+			}
+			r := reports[t.Name]
+			if !r.Installed && verifier.Status(r.Status) == verifier.StatusOK && !doctorPathUnderAESBin(app, r.Path) {
+				add("info", driftUnmanaged, r.Name, "present on this machine but not tracked by aes")
 			}
 		}
 	}
