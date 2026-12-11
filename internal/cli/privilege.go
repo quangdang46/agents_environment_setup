@@ -191,11 +191,18 @@ func authorizeBatch(ctx context.Context, app *App, f *Flags, batch *privilegeBat
 	case pkg.SudoValid(ctx):
 		established = true
 	case privilegeMode(f) == installer.ModeNonInteractive:
+		pkg.MarkPrivilegeUnavailable("sudo credentials are not available non-interactively")
 		pr.Warn("sudo credentials are not available; privileged steps will be reported for a human to run")
 	default:
 		established = establishSudo(ctx, app, f, pkg, pr)
 	}
 	if !established {
+		// One establishment attempt is all the run gets. Marking
+		// privilege unavailable here is what stops every apt tool
+		// from prompting on its own after the batch failed —
+		// the 15-prompt wrong-password run of retest B-5. The
+		// tools report their manual steps and the run exits 5.
+		pkg.MarkPrivilegeUnavailable("sudo credentials could not be established")
 		return noop
 	}
 
@@ -214,9 +221,11 @@ func authorizeBatch(ctx context.Context, app *App, f *Flags, batch *privilegeBat
 		var pe *exec.PrivilegeError
 		if errors.As(err, &pe) {
 			// Sudo refused mid-preamble (a credential that expired
-			// between the check and the work). Fall back to per-tool
-			// reporting rather than aborting the run.
-			pkg.Preauthorized = false
+			// between the check and the work). Privilege is
+			// unavailable for the rest of the run: the tools
+			// report their manual steps and the run exits 5,
+			// rather than each tool asking again.
+			pkg.MarkPrivilegeUnavailable("sudo refused during the privileged preamble")
 			pr.Warn("sudo refused during the privileged preamble; privileged steps will be reported for a human to run")
 			return noop
 		}
@@ -237,6 +246,7 @@ func establishSudo(ctx context.Context, app *App, f *Flags, pkg *installer.Packa
 		// No terminal to ask on. This is the B4 case: report rather
 		// than block. The batch was printed above; the installs that
 		// need it will fail with the same commands and exit 5.
+		pkg.MarkPrivilegeUnavailable("no terminal available to confirm privileged steps")
 		pr.Warn("no terminal available to confirm privileged steps; they will be reported for a human to run")
 		return false
 	}
@@ -250,11 +260,13 @@ func establishSudo(ctx context.Context, app *App, f *Flags, pkg *installer.Packa
 		answer, rerr := bufio.NewReader(tty).ReadString('\n')
 		if rerr != nil && answer == "" {
 			fmt.Fprintln(app.Err, "\nnot confirmed")
+			pkg.MarkPrivilegeUnavailable("privileged commands were not confirmed")
 			return false
 		}
 		switch strings.ToLower(strings.TrimSpace(answer)) {
 		case "y", "yes":
 		default:
+			pkg.MarkPrivilegeUnavailable("privileged commands were not confirmed")
 			pr.Warn("privileged commands not confirmed; they will be reported for a human to run")
 			return false
 		}
@@ -262,7 +274,8 @@ func establishSudo(ctx context.Context, app *App, f *Flags, pkg *installer.Packa
 
 	fmt.Fprintln(app.Err, "aes: sudo needs your password once for the commands above.")
 	if err := pkg.ValidateSudo(ctx); err != nil {
-		pr.Warn("sudo credentials could not be established; privileged steps will be reported for a human to run")
+		pkg.MarkPrivilegeUnavailable("sudo authentication failed")
+		pr.Warn("sudo authentication failed; privileged steps will be reported for a human to run and will not prompt again")
 		return false
 	}
 	return true

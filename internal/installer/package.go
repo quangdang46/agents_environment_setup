@@ -153,6 +153,20 @@ type PackageInstaller struct {
 	// question twenty times.
 	Preauthorized bool
 
+	// PrivilegeUnavailable records that sudo cannot be used for the
+	// rest of this run: authentication failed, the user declined the
+	// batch, no terminal exists to ask on, or sudo refused a command.
+	// It is sticky on purpose. The retest measured what non-sticky
+	// looks like: one wrong password at the batch `sudo -v`, then
+	// every apt tool prompted on its own — 15 prompts — and the run
+	// exited 6 as though apt had failed (B-5). With the flag set,
+	// each remaining apt tool reports its manual step immediately
+	// and the run exits 5: one establishment attempt, one clear
+	// message, no re-asking.
+	PrivilegeUnavailable bool
+	// PrivilegeUnavailableReason names why, for the run's narration.
+	PrivilegeUnavailableReason string
+
 	// KeepaliveInterval paces the sudo credential refresh while a run is
 	// in flight. Zero means 60s.
 	KeepaliveInterval time.Duration
@@ -242,6 +256,18 @@ func (p *PackageInstaller) out() io.Writer {
 		return p.Out
 	}
 	return os.Stderr
+}
+
+// MarkPrivilegeUnavailable makes sudo refusal sticky for the rest
+// of the run. The first reason wins: it is the one the user acted
+// on, and later refusals are consequences of it.
+func (p *PackageInstaller) MarkPrivilegeUnavailable(reason string) {
+	if p.PrivilegeUnavailable {
+		return
+	}
+	p.PrivilegeUnavailable = true
+	p.PrivilegeUnavailableReason = reason
+	p.Preauthorized = false
 }
 
 func (p *PackageInstaller) root() bool {
@@ -659,7 +685,7 @@ func (p *PackageInstaller) installApt(ctx context.Context, a Action) error {
 	// one command and approves one command: the whole repair, in the order it
 	// has to happen. Splitting it into two privileged steps would ask the
 	// same person to approve the same repair twice.
-	if a.Force {
+	if a.Force && !p.PrivilegeUnavailable {
 		restore, cleanup := p.aptArchiveRestore(ctx, owners)
 		defer cleanup()
 		if restore != "" {
@@ -677,6 +703,10 @@ func (p *PackageInstaller) installApt(ctx context.Context, a Action) error {
 	// by hand starts from whatever state the machine is in, not from
 	// this run's preamble.
 	manual := manualAptCommand(work.SourceCommands, base)
+
+	if p.PrivilegeUnavailable && !p.root() {
+		return &exec.PrivilegeError{Command: manual, NonInteractive: p.mode() == ModeNonInteractive}
+	}
 
 	// Already root: no escalation question arises. Containers and CI images
 	// land here, and it is why `aes test` needs no password.
@@ -946,6 +976,7 @@ func (p *PackageInstaller) runPrivilegedStepT(ctx context.Context, cmd, manual s
 	}
 	res, err := p.privilegedT(timeout)(ctx, p.sudoPrefix()+cmd, p.sudoAuth("apt privileged step"))
 	if err != nil && (sudoRefused(res) || sudoRefusedText(err.Error())) {
+		p.MarkPrivilegeUnavailable("sudo refused a privileged command")
 		return res, &exec.PrivilegeError{Command: manual, NonInteractive: p.mode() == ModeNonInteractive}
 	}
 	return res, err
@@ -1161,6 +1192,7 @@ func (p *PackageInstaller) runApt(ctx context.Context, tool, cmd, manual string,
 			return nil
 		}
 		if sudoRefused(res) || sudoRefusedText(err.Error()) {
+			p.MarkPrivilegeUnavailable("sudo refused a privileged command")
 			p.printf("aes: could not install %s automatically. Run this yourself:\n\n    %s\n\n", tool, manual)
 			return &exec.PrivilegeError{Command: manual, NonInteractive: p.mode() == ModeNonInteractive}
 		}
@@ -1454,6 +1486,7 @@ func (p *PackageInstaller) authorize(command string) error {
 	in := p.confirmInput()
 	if f, ok := in.(*os.File); ok && !isTerminalFile(f) {
 		p.printf("aes: no terminal to confirm on; not running: sudo %s\n", command)
+		p.MarkPrivilegeUnavailable("no terminal to confirm privileged steps on")
 		return &exec.PrivilegeError{Command: "sudo " + command, NonInteractive: false}
 	}
 	p.printf("Run it now? [y/N] ")
@@ -1461,12 +1494,14 @@ func (p *PackageInstaller) authorize(command string) error {
 	if err != nil && answer == "" {
 		// EOF with nothing read: no confirmation was given.
 		p.printf("\nnot confirmed\n")
+		p.MarkPrivilegeUnavailable("privileged steps were not confirmed")
 		return &exec.PrivilegeError{Command: "sudo " + command, NonInteractive: false}
 	}
 	switch strings.ToLower(strings.TrimSpace(answer)) {
 	case "y", "yes":
 		return nil
 	default:
+		p.MarkPrivilegeUnavailable("privileged steps were not confirmed")
 		return &exec.PrivilegeError{Command: "sudo " + command, NonInteractive: false}
 	}
 }

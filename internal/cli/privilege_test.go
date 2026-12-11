@@ -42,6 +42,9 @@ type aptHarness struct {
 	// the password but the credential cache never sticks, so every
 	// `sudo -n true` fails.
 	noCache bool
+	// authFail models a wrong password: `sudo -v` fails the way sudo
+	// does after its attempts are exhausted.
+	authFail bool
 }
 
 func newAptHarness(t *testing.T, tools ...string) *aptHarness {
@@ -96,6 +99,10 @@ func newAptHarness(t *testing.T, tools ...string) *aptHarness {
 				return exec.Result{ExitCode: 1, Stderr: "sudo: a password is required"},
 					errors.New("sudo: a password is required")
 			case cmd == "sudo -v":
+				if h.authFail {
+					return exec.Result{ExitCode: 1, Stderr: "sudo: 3 incorrect password attempts"},
+						errors.New("sudo: 3 incorrect password attempts")
+				}
 				if !h.noCache {
 					h.credsValid = true
 				}
@@ -747,5 +754,52 @@ func TestBatchCommandsDedupeSharedAptSource(t *testing.T) {
 	}
 	if keyrings != 1 || lists != 1 {
 		t.Errorf("batch names the shared keyring %d times and list %d times, want 1 each: %v", keyrings, lists, cmds)
+	}
+}
+
+// A wrong sudo password ends the privileged half of the run at the
+// one establishment attempt: exit 5, no per-tool re-prompts, no
+// privileged command executed. The retest measured the opposite —
+// the batch `sudo -v` failed, then every apt tool prompted on its
+// own (15 prompts), the deferred pass prompted again, and the run
+// exited 6 as if apt itself had failed (B-5).
+func TestSetupWrongSudoPasswordExits5Once(t *testing.T) {
+	h := newAptHarness(t, "fixjq", "fixbat")
+	h.authFail = true
+	tty, err := os.CreateTemp(t.TempDir(), "tty")
+	if err != nil {
+		t.Fatalf("tty: %v", err)
+	}
+	defer tty.Close()
+	h.app.TTYFile = tty
+
+	code, sum := h.run(t, "--yes", "--only", "fixjq", "--only", "fixbat")
+	if code != ExitNeedsPrivilege {
+		t.Fatalf("exit = %d, want 5 (a human step is outstanding)\nstderr:\n%s", code, h.stderr.String())
+	}
+	if sum == nil || !sum.NeedsPrivilege {
+		t.Fatalf("summary = %+v, want needs_privilege", sum)
+	}
+	calls := h.privCalls()
+	if n := countContaining(calls, "sudo -v"); n != 1 {
+		t.Errorf("sudo -v ran %d times, want exactly 1 establishment attempt: %v", n, calls)
+	}
+	if n := countContaining(calls, "apt-get"); n != 0 {
+		t.Errorf("%d apt-get commands ran after authentication failed, want 0: %v", n, calls)
+	}
+	// Nothing may run after the failed establishment: the calls
+	// before `sudo -v` are the validity probes that lead to it.
+	for i, c := range calls {
+		if c == "sudo -v" && i != len(calls)-1 {
+			t.Errorf("privileged calls continued after the failed sudo -v: %v", calls)
+		}
+	}
+	if !strings.Contains(h.stderr.String(), "sudo authentication failed") {
+		t.Errorf("stderr does not name the authentication failure:\n%s", h.stderr.String())
+	}
+	for _, r := range sum.Results {
+		if !r.NeedsPrivilege {
+			t.Errorf("tool %s = %+v, want needs_privilege", r.Name, r)
+		}
 	}
 }

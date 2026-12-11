@@ -1250,3 +1250,71 @@ func TestBrewTransientFailureRetriesOnce(t *testing.T) {
 		}
 	})
 }
+
+// Once privilege is unavailable — authentication failed, the user
+// declined, sudo refused — every later apt install reports the
+// manual step immediately instead of asking again. The retest
+// counted 15 prompts after one wrong password because each tool
+// re-ran its own privilege path (B-5).
+func TestPrivilegeUnavailableStopsEveryAptTool(t *testing.T) {
+	t.Parallel()
+
+	rec := &recorder{}
+	unpriv, priv := rec.installers()
+	p := &PackageInstaller{
+		RunUnprivileged: unpriv,
+		RunPrivileged:   priv,
+		IsRoot:          func() bool { return false },
+		Mode:            ModeYes,
+		Out:             io.Discard,
+	}
+	p.MarkPrivilegeUnavailable("sudo authentication failed")
+
+	for _, tool := range []string{"jq", "tmux"} {
+		a := pkgAction(manifest.ManagerApt, tool)
+		a.Tool = tool
+		err := p.Install(context.Background(), a)
+		var pe *exec.PrivilegeError
+		if !errors.As(err, &pe) {
+			t.Fatalf("install %s: error = %v, want a PrivilegeError naming the manual step", tool, err)
+		}
+		if !strings.Contains(pe.Command, "install -y "+tool) {
+			t.Errorf("install %s: manual command %q does not name the install", tool, pe.Command)
+		}
+	}
+	if len(rec.privileged) != 0 {
+		t.Errorf("privileged commands ran after privilege was marked unavailable: %v", rec.privileged)
+	}
+}
+
+// A sudo refusal during one tool's install is sticky: the next tool
+// must not prompt again.
+func TestSudoRefusalIsSticky(t *testing.T) {
+	t.Parallel()
+
+	rec := &recorder{privErr: errors.New("sudo: a password is required")}
+	unpriv, priv := rec.installers()
+	p := &PackageInstaller{
+		RunUnprivileged: unpriv,
+		RunPrivileged:   priv,
+		IsRoot:          func() bool { return false },
+		Mode:            ModeYes,
+		Out:             io.Discard,
+	}
+	a := pkgAction(manifest.ManagerApt, "jq")
+	if err := p.Install(context.Background(), a); err == nil {
+		t.Fatal("install succeeded against a refusing sudo")
+	}
+	callsAfterFirst := len(rec.privileged)
+	b := pkgAction(manifest.ManagerApt, "tmux")
+	b.Tool = "tmux"
+	err := p.Install(context.Background(), b)
+	var pe *exec.PrivilegeError
+	if !errors.As(err, &pe) {
+		t.Fatalf("second install: error = %v, want a PrivilegeError", err)
+	}
+	if len(rec.privileged) != callsAfterFirst {
+		t.Errorf("the second tool invoked sudo again (%d -> %d calls); a refusal must be sticky",
+			callsAfterFirst, len(rec.privileged))
+	}
+}
