@@ -35,8 +35,13 @@ type listOutput struct {
 	// Catalog names the source the rows were resolved against, so a
 	// machine-parseable consumer can tell a fetched catalog from the
 	// compiled-in one without parsing prose.
-	Catalog string        `json:"catalog,omitempty"`
-	Error   *errorPayload `json:"error,omitempty"`
+	Catalog string `json:"catalog,omitempty"`
+	// CatalogNote explains a catalog fallback, when one happened. The
+	// note also goes to stderr; carrying it here means a machine
+	// consumer never has to parse prose to learn the catalog it got
+	// was not the catalog it asked for.
+	CatalogNote string        `json:"catalog_note,omitempty"`
+	Error       *errorPayload `json:"error,omitempty"`
 }
 
 type toolReport struct {
@@ -188,7 +193,7 @@ func runList(ctx context.Context, app *App, f *Flags, extra any, args []string) 
 	}
 
 	if f.JSON {
-		return writeJSON(app.Out, listOutput{Tools: rows, Catalog: rc.CatalogSource})
+		return writeJSON(app.Out, listOutput{Tools: rows, Catalog: rc.CatalogSource, CatalogNote: rc.CatalogNote})
 	}
 	if len(rows) == 0 {
 		fmt.Fprintln(app.Out, "no tools apply to this platform")
@@ -278,7 +283,7 @@ func runVerify(ctx context.Context, app *App, f *Flags, extra any, args []string
 	}
 
 	if f.JSON {
-		out := listOutput{Tools: rows, Catalog: rc.CatalogSource}
+		out := listOutput{Tools: rows, Catalog: rc.CatalogSource, CatalogNote: rc.CatalogNote}
 		if len(failure.Missing) > 0 || len(failure.Stale) > 0 {
 			// The error travels inside the document, not after it: stdout
 			// must stay a single parseable value, and a CI consumer needs

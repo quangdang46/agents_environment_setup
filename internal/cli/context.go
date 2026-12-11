@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/quangdang46/agents_environment_setup/internal/catalog"
 	"github.com/quangdang46/agents_environment_setup/internal/catalogsrc"
@@ -33,6 +34,17 @@ type runContext struct {
 	// "cache@<tag>", "embedded@<version>", "checkout" or "override".
 	// Reports carry it so a substituted catalog is never silent.
 	CatalogSource string
+	// CatalogRoot is the directory catalog.Load consumed for this run.
+	// Tool config files live beside their tool.yaml under it, so
+	// writeToolConfigs reads from here — never from App.CatalogRoot,
+	// which is the test seam and empty in production (M6: the seam was
+	// the only place the value existed, so production copied nothing).
+	CatalogRoot string
+	// CatalogNote explains a catalog fallback ("remote failed to load;
+	// using embedded"). It rides into JSON envelopes beside
+	// CatalogSource so a substituted catalog is never silent to a
+	// machine consumer either.
+	CatalogNote string
 }
 
 // catalogMode resolves the --remote/--fixed flags and the
@@ -82,19 +94,33 @@ func (a *App) ResolveCatalog(f *Flags) (*catalogsrc.Catalog, error) {
 
 // resolve loads the catalog and detects the host.
 //
-// Both failures are the caller's to report, not this function's to soften: a
-// corrupt catalog is exit 3 and an unsupported platform is exit 4, and
-// collapsing either into a generic failure would break the exit contract.
+// A platform failure is the caller's to report, not this function's to
+// soften: an unsupported platform is exit 4, and collapsing it into a
+// generic failure would break the exit contract.
+//
+// A catalog that fails to LOAD is different by source. A fetched catalog
+// (remote or cache) that no longer parses — a release newer than this
+// binary's schema, a cache corrupted on disk — falls back to the embedded
+// catalog with a note, exactly as a fetch failure does: one bad release
+// must not take down every command, `aes list` included. A checkout or
+// override catalog that fails to load stays a hard error (exit 3): those
+// are the developer's own manifests, and silently substituting the
+// embedded catalog would hide the very error they are editing against.
 func (a *App) resolve(f *Flags) (*runContext, error) {
 	src, err := a.ResolveCatalog(f)
 	if err != nil {
 		return nil, err
 	}
 	cat, err := catalog.Load(src.Root)
-	src.Release()
 	if err != nil {
-		return nil, err
+		fbSrc, fbCat, ferr := a.loadFallbackCatalog(f, src, err)
+		src.Release()
+		if ferr != nil {
+			return nil, ferr
+		}
+		src, cat = fbSrc, fbCat
 	}
+	src.Release()
 	if src.Note != "" {
 		fmt.Fprintf(a.Err, "aes: note: %s\n", src.Note)
 	}
@@ -102,7 +128,33 @@ func (a *App) resolve(f *Flags) (*runContext, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &runContext{App: a, Flags: f, Catalog: cat, Host: host, CatalogSource: src.Source}, nil
+	return &runContext{
+		App: a, Flags: f, Catalog: cat, Host: host,
+		CatalogSource: src.Source, CatalogRoot: src.Root, CatalogNote: src.Note,
+	}, nil
+}
+
+// loadFallbackCatalog retries a failed catalog.Load against the embedded
+// catalog, for fetched sources only. It returns the original load error
+// (wrapped with the fallback's own failure, when there is one) whenever
+// the fallback does not apply or does not succeed, so the exit-3 contract
+// for a genuinely corrupt catalog is unchanged.
+func (a *App) loadFallbackCatalog(f *Flags, src *catalogsrc.Catalog, loadErr error) (*catalogsrc.Catalog, *catalog.Catalog, error) {
+	fetched := strings.HasPrefix(src.Source, "remote@") || strings.HasPrefix(src.Source, "cache@")
+	if !fetched || a.CatalogSrc == nil {
+		return nil, nil, loadErr
+	}
+	emb, err := a.CatalogSrc.Resolve(context.Background(), catalogsrc.ModeEmbedded, f == nil || !f.DryRun)
+	if err != nil {
+		return nil, nil, fmt.Errorf("%w (embedded fallback also failed: %v)", loadErr, err)
+	}
+	cat, err := catalog.Load(emb.Root)
+	if err != nil {
+		emb.Release()
+		return nil, nil, fmt.Errorf("%w (embedded fallback also failed to load: %v)", loadErr, err)
+	}
+	emb.Note = fmt.Sprintf("catalog from %s failed to load: %v; using the catalog embedded in this binary", src.Source, loadErr)
+	return emb, cat, nil
 }
 
 // target is the machine this run is about, for the verifier.

@@ -326,7 +326,7 @@ func TestFindRepoRootRequiresTools(t *testing.T) {
 	dir := t.TempDir()
 	// A go.mod alone is not a checkout: any Go project has one, and only a
 	// populated tools/ makes it aes's own source tree.
-	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module x\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module github.com/quangdang46/agents_environment_setup\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	chdir(t, dir)
@@ -345,6 +345,54 @@ func TestFindRepoRootRequiresTools(t *testing.T) {
 	}
 	if got := FindRepoRoot(); got != want {
 		t.Errorf("FindRepoRoot = %q, want %q", got, want)
+	}
+}
+
+// A user's own Go project with a tools/ directory is not an aes checkout,
+// however catalog-shaped its tools/ looks. The old "go.mod + populated
+// tools/" test hijacked the catalog of an installed aes run inside such a
+// project; the module path is the identity that separates the two.
+func TestFindRepoRootRejectsForeignModule(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/someones/project\n\ngo 1.26\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Even a tools/ tree carrying parseable tool.yaml files must not
+	// qualify: the hijack is about whose catalog it is, not its shape.
+	toolDir := filepath.Join(dir, "tools", "utility", "demo")
+	if err := os.MkdirAll(toolDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(toolDir, "tool.yaml"), []byte(demoManifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	chdir(t, dir)
+	if got := FindRepoRoot(); got != "" {
+		t.Errorf("FindRepoRoot = %q inside a foreign Go project, want \"\" (catalog hijack)", got)
+	}
+	// From a subdirectory too: the walk up must stop at the foreign
+	// go.mod, not continue past it.
+	sub := filepath.Join(dir, "internal", "thing")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	chdir(t, sub)
+	if got := FindRepoRoot(); got != "" {
+		t.Errorf("FindRepoRoot = %q from a foreign project's subdirectory, want \"\"", got)
+	}
+}
+
+func TestModulePathOf(t *testing.T) {
+	cases := map[string]string{
+		"module github.com/quangdang46/agents_environment_setup\n\ngo 1.26.4\n": "github.com/quangdang46/agents_environment_setup",
+		"// comment\nmodule example.com/x // trailing\n":                        "example.com/x",
+		"go 1.26\n": "",
+		"":          "",
+	}
+	for in, want := range cases {
+		if got := modulePathOf([]byte(in)); got != want {
+			t.Errorf("modulePathOf(%q) = %q, want %q", in, got, want)
+		}
 	}
 }
 
