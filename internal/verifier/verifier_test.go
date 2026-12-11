@@ -108,6 +108,22 @@ func TestExtractVersion(t *testing.T) {
 		// one, so a version or a year on line 2 never displaces a real line 1.
 		{"second line ignored when line 1 has a version", "tool 1.2.3\nbuilt 2019 with go1.4\n", "1.2.3"},
 		{"copyright year ignored when line 1 has a version", "ripgrep 14.1.1\nCopyright 2011-2024\n", "14.1.1"},
+
+		// Captured verbatim 2026-12-11 from the real binaries while
+		// investigating the Layer 1 vercel/tailscale failures. Both
+		// manifests' probes were correct; the binaries resolving on that
+		// machine were name-colliding platform CLIs (see
+		// hostProbeFailure). These cases pin the real outputs so a parser
+		// change cannot quietly break the tools that were blamed.
+		{"vercel bare version line", "68.9.0\n", "68.9.0"},
+		// tailscale prints its version on line 1, then commit hashes and
+		// the Go toolchain's version. Line 1 must win over all of them:
+		// "go1.22.5" is the toolchain, not tailscale.
+		{"tailscale with commit and go version lines", "1.70.0\n  tailscale commit: 0e0a212418fbf8243cb3f06634367b61e81ea9db\n  other commit: 26f80df929d9ae698931e4dd1fbdf05f2138ff6f\n  go version: go1.22.5\n", "1.70.0"},
+		// A usage error from a different program sharing the name has no
+		// version in it. Extracting one would turn an impostor binary
+		// into a passing verification.
+		{"usage error from a name-colliding binary", "error: unexpected argument '--version' found\n\nUsage: vercel <COMMAND>\n\nFor more information, try '--help'.\n", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := ExtractVersion(tc.output); got != tc.want {

@@ -182,6 +182,50 @@ func resolvesUnderAESBin(resolved string) bool {
 	return strings.Contains(clean, "/.aes/bin/")
 }
 
+// hostProbeFailure reports whether got is a host binary that cannot falsify
+// AES's claim: the name resolved outside the AES bin directory, and the
+// version probe ran and exited non-zero (ProbeFailed), so no version could
+// be read.
+//
+// Name resolution is not tool identity. Measured 2026-12-11 on the sandbox
+// VM: `vercel` and `tailscale` resolve to /opt/hatch/bin — Hatch's own
+// connector CLIs, unrelated programs that share the names. Their probes
+// exit 2 with a usage error ("error: unexpected argument '--version'
+// found"), while the real tools answer the same probes with exit 0 and a
+// parseable version (vercel 68.9.0 prints "68.9.0"; tailscale prints
+// "1.70.0" on line 1). Verify reports the impostors honestly —
+// StatusUnknown with ProbeFailed set — and a test that reads that as
+// "tested:true is lying" sends the next person to the manifest for a fault
+// that is not there. This is the same host-vs-AES distinction the stale
+// rule above already makes for psql: tested:true records what AES
+// installs, not what the host ships under the same name.
+//
+// The boundary is ProbeFailed, and both sides of it matter:
+//
+//   - Probe exited 0 but printed no version (ProbeFailed false): the
+//     binary ran and the probe is wrong or the tool is mute — the slb
+//     shape. That is a broken probe and must keep failing here, wherever
+//     the binary lives.
+//   - Probe timed out (ProbeFailed false): a slow binary is not an
+//     impostor, and dismissing it would repeat the pi mistake of reading
+//     one slow probe as no evidence.
+//   - Binary under the AES bin directory: AES installed it, so its probe
+//     failing is AES's claim failing. Never skipped.
+func hostProbeFailure(got Result) bool {
+	return got.Status == StatusUnknown && got.ProbeFailed && !resolvesUnderAESBin(got.Path)
+}
+
+// probeErrorText renders a Result's probe error for a test message: one
+// line, or "none" when the probe ran cleanly. The failure messages below
+// used to say "stderr from the probe may explain it" while discarding the
+// very text that explains it.
+func probeErrorText(got Result) string {
+	if strings.TrimSpace(got.ProbeError) == "" {
+		return "none"
+	}
+	return strings.ReplaceAll(strings.TrimSpace(got.ProbeError), "\n", "; ")
+}
+
 // toolFor builds the manifest a real tool.yaml would carry for this fixture.
 func (f layer1Fixture) tool() *manifest.Tool {
 	return &manifest.Tool{
@@ -199,27 +243,37 @@ func TestLayer1VerifyFixtures(t *testing.T) {
 	}
 	for _, f := range layer1Fixtures {
 		t.Run(f.name, func(t *testing.T) {
-			// LookPath, not a shell: `command -v` in zsh reports function and
-			// alias definitions, and this machine aliases tmux to a plugin
-			// wrapper. A shell check would pass a tool that has no binary.
-			path, err := exec.LookPath(f.bin)
-			if err != nil {
+			// LookPathFor, not a shell: `command -v` in zsh reports function
+			// and alias definitions, and this machine aliases tmux to a
+			// plugin wrapper. A shell check would pass a tool that has no
+			// binary. LookPathFor rather than exec.LookPath because it is
+			// the resolution Verify itself uses (AES bin first, then PATH):
+			// presence-checking one binary and probing another is how a
+			// fixture ends up asserting against a copy nobody installed.
+			if _, err := LookPathFor(f.bin); err != nil {
 				t.Skipf("%s is not installed on this machine", f.bin)
 			}
 
 			got := Verify(f.tool())
-			if got.Status == StatusStale && !resolvesUnderAESBin(path) {
+			if hostProbeFailure(got) {
+				t.Skipf("%s resolves to %s, whose version probe failed (%s) — "+
+					"not the %s AES installs; the fixture records what AES installs, not what the host ships under the same name",
+					f.name, got.Path, probeErrorText(got), f.name)
+			}
+			if got.Status == StatusStale && !resolvesUnderAESBin(got.Path) {
 				// Same rule as the tested:true check below: a host build
 				// below the fixture floor is the host's version, not a
 				// broken fixture. The ubuntu runners carry psql 16 from
 				// their own service while postgres18's floor is 18.
+				// got.Path, not a fresh LookPath: it is the binary Verify
+				// actually probed.
 				t.Skipf("%s resolves to a host build at %s reporting %q, below the floor %q",
-					f.name, path, got.Version, f.min)
+					f.name, got.Path, got.Version, f.min)
 			}
 
 			if got.Status != StatusOK {
-				t.Errorf("Status = %q, want %q (version %q, stderr from the probe may explain it)",
-					got.Status, StatusOK, got.Version)
+				t.Errorf("Status = %q, want %q (version %q, probe error: %s)",
+					got.Status, StatusOK, got.Version, probeErrorText(got))
 			}
 			if got.Version == "" {
 				t.Error("Version is empty; a version command was declared, so one was expected")
@@ -322,6 +376,18 @@ func TestTestedToolsPassLayer1(t *testing.T) {
 				t.Skipf("%s is not installed on this machine", tool.Name)
 			}
 			got := Verify(tool)
+			if hostProbeFailure(got) {
+				// The name resolves to a host binary whose version probe
+				// ran and failed — measured 2026-12-11 with Hatch's own
+				// `vercel`/`tailscale` connector CLIs shadowing the real
+				// tools in /opt/hatch/bin. That binary is not the tool
+				// tested:true was proven against, so it cannot falsify
+				// the flag; an AES-installed copy failing the same probe
+				// still fails below. See hostProbeFailure.
+				t.Skipf("%s resolves to %s, whose version probe failed (%s) — "+
+					"not the %s AES installs; the flag records what AES installs, not what the host ships under the same name",
+					tool.Name, got.Path, probeErrorText(got), tool.Name)
+			}
 			if got.Status == StatusStale && !resolvesUnderAESBin(got.Path) {
 				// A binary AES did not install is the host's, not AES's claim.
 				//
@@ -340,8 +406,72 @@ func TestTestedToolsPassLayer1(t *testing.T) {
 			// version cannot be read has not had its minimum verified, which is
 			// the whole claim the flag makes.
 			if got.Status != StatusOK {
-				t.Errorf("%s is marked tested:true but verifies as %q (version %q) — flip it to tested:false",
-					tool.Name, got.Status, got.Version)
+				t.Errorf("%s is marked tested:true but verifies as %q (version %q, probe error: %s) — flip it to tested:false",
+					tool.Name, got.Status, got.Version, probeErrorText(got))
+			}
+		})
+	}
+}
+
+// The host-probe-failure skip is a classification, and classifications rot
+// silently: widen it and a broken probe stops failing anywhere; narrow it
+// and every machine with a name-colliding binary reports tested:true as a
+// lie. These cases pin both edges with synthetic Results, so the rule is
+// checked on machines that have no impostor binary to discover it with.
+func TestHostProbeFailureClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		got  Result
+		want bool
+	}{
+		{
+			// The measured case: Hatch's connector CLI at
+			// /opt/hatch/bin/vercel exits 2 on --version.
+			"host impostor, probe exited non-zero",
+			Result{Status: StatusUnknown, ProbeFailed: true, Path: "/opt/hatch/bin/vercel"},
+			true,
+		},
+		{
+			// AES installed this copy; its probe failing is AES's claim
+			// failing and must never be excused as a host artifact.
+			"AES-installed binary, probe exited non-zero",
+			Result{Status: StatusUnknown, ProbeFailed: true, Path: "/home/u/.aes/bin/vercel"},
+			false,
+		},
+		{
+			// The slb shape: the binary ran, exited 0, printed no
+			// version. That is a broken probe, and it must keep failing
+			// even on a host binary.
+			"host binary ran cleanly but printed no version",
+			Result{Status: StatusUnknown, ProbeFailed: false, Path: "/usr/bin/slb"},
+			false,
+		},
+		{
+			// A timeout never sets ProbeFailed: slow is not impostor.
+			"host binary, probe timed out",
+			Result{Status: StatusUnknown, ProbeFailed: false, Path: "/usr/bin/pi",
+				ProbeError: "command timed out"},
+			false,
+		},
+		{
+			"healthy tool",
+			Result{Status: StatusOK, Version: "68.9.0", Path: "/usr/local/bin/vercel"},
+			false,
+		},
+		{
+			"stale host build is the stale rule's case, not this one",
+			Result{Status: StatusStale, Version: "16.0", Path: "/usr/bin/psql"},
+			false,
+		},
+		{
+			"missing tool",
+			Result{Status: StatusMissing},
+			false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := hostProbeFailure(tc.got); got != tc.want {
+				t.Errorf("hostProbeFailure(%+v) = %v, want %v", tc.got, got, tc.want)
 			}
 		})
 	}
