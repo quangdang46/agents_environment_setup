@@ -21,10 +21,12 @@
 <div align="center">
 
 ```bash
-curl -fsSL "https://raw.githubusercontent.com/quangdang46/agents_environment_setup/main/install.sh?$(date +%s)" | sh
-export PATH="$HOME/.aes/bin:$PATH"   # install.sh prints this line
-aes setup
+curl -fsSL https://raw.githubusercontent.com/quangdang46/agents_environment_setup/main/install.sh | sh -s -- --yes
 ```
+
+One command: installs `aes`, runs the full setup, links your shell
+environment, and verifies the result. Open a new terminal when it finishes.
+For CI, use `--non-interactive` instead of `--yes`.
 
 </div>
 
@@ -196,30 +198,57 @@ aes forget jq --confirm
 
 ## Installation
 
-`install.sh` installs **aes only**. It does not install tools — that is
-`aes setup`'s job, and keeping the bootstrap to five steps is deliberate.
+`install.sh` installs `aes` itself — that part stays a small, auditable
+bootstrap. With `--yes` (or `--non-interactive` for CI) it then hands over
+to `aes setup` and links your shell environment, so one command takes the
+machine from nothing to done. Without those flags it installs **aes only**
+and prints the next steps, exactly as it always has. All tool-installation
+logic lives in the Go binary either way.
 
-### 1. Bootstrap (recommended)
-
-```bash
-curl -fsSL "https://raw.githubusercontent.com/quangdang46/agents_environment_setup/main/install.sh?$(date +%s)" | sh
-```
-
-Pin a release, or change the prefix:
+### 1. One command (recommended)
 
 ```bash
-curl -fsSL "https://raw.githubusercontent.com/quangdang46/agents_environment_setup/main/install.sh?$(date +%s)" \
-  | sh -s -- --version v0.1.1 --prefix "$HOME/.aes"
+curl -fsSL https://raw.githubusercontent.com/quangdang46/agents_environment_setup/main/install.sh | sh -s -- --yes
 ```
 
-The bootstrap detects OS/arch, downloads the release asset, verifies its
-sha256 against `checksums.txt`, refuses archive entries with absolute or `..`
-paths, and then runs `aes --version`. A checksum mismatch aborts before the
+That installs `aes`, runs the full setup (sudo is asked once, on your
+terminal), writes and links the shell environment, and verifies the
+result. Open a new terminal when it finishes. Re-running the same command
+is safe: finished work is verified and skipped.
+
+For automation, `--non-interactive` never prompts; a step that needs a
+human ends the run with exit 5 and the exact command to run. Narrow the
+setup with `--only <tool>` / `--exclude <tool>`, preview it with
+`--dry-run`, pin a release or change the prefix:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/quangdang46/agents_environment_setup/main/install.sh \
+  | sh -s -- --yes --version v0.2.0 --prefix "$HOME/.aes"
+```
+
+Bootstrap only (install `aes`, set up tools yourself afterwards):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/quangdang46/agents_environment_setup/main/install.sh | sh
+export PATH="$HOME/.aes/bin:$PATH"   # install.sh prints this line
+aes setup
+```
+
+The bootstrap preflights the machine before downloading, retries downloads
+and falls back from curl to wget, verifies the release sha256 against
+`checksums.txt`, refuses archive entries that escape the destination or
+carry links, and only replaces an existing `aes` after the new binary has
+proven it reports the requested version — a failed verification leaves
+your previous `aes` untouched. A checksum mismatch aborts before the
 binary is written.
 
-Flags it actually accepts: `--version`, `--prefix`, `--base-url`, `--help`.
-There is no `--easy-mode`; this installer rejects unknown flags rather than
-guessing.
+Flags it actually accepts: `--yes`, `--non-interactive`, `--dry-run`,
+`--only`, `--exclude`, `--allow-unproven`, `--force`, `--version`,
+`--prefix`, `--base-url`, `--help`. There is no `--easy-mode`; this
+installer rejects unknown flags rather than guessing. Exit codes follow
+the `aes` contract (0 done, 2 usage, 3 corrupt download, 4 unsupported
+platform, 5 privileged step needs a human, 6 verification failed), and a
+failed setup run prints the same one-liner to run again.
 
 ### 2. Download a release directly
 
