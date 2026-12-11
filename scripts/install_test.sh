@@ -387,12 +387,23 @@ echo
 echo "13. lock, relative prefix, DEST-is-directory, TMPDIR fallback, HOME unset"
 PREFIX="$WORK/locked"
 mkdir -p "$PREFIX/.bootstrap.lock"
-printf '4242\n' > "$PREFIX/.bootstrap.lock/pid"
+printf '%s\n' "$$" > "$PREFIX/.bootstrap.lock/pid"
 run_rc sh "$INSTALL_SH" --base-url "file://$SERVE" --version test --prefix "$PREFIX"
 if [ "$RC" = "1" ]; then case "$OUT" in *"already running"*) ok "held lock refuses a second bootstrap" ;; *) bad "held lock refuses a second bootstrap" "$OUT" ;; esac; else bad "held lock refuses a second bootstrap" "exit $RC: $OUT"; fi
 rm -rf "$PREFIX/.bootstrap.lock"
 run_rc sh "$INSTALL_SH" --base-url "file://$SERVE" --version test --prefix "$PREFIX"
 if [ "$RC" = "0" ] && [ -x "$PREFIX/bin/aes" ]; then ok "bootstrap proceeds once the lock is gone"; else bad "bootstrap proceeds once the lock is gone" "exit $RC: $OUT"; fi
+
+# A lock whose holder died without cleanup (hard kill) is reclaimed,
+# not a manual chore: the resume command is the whole recovery (C-1).
+PREFIX="$WORK/stale-lock"
+mkdir -p "$PREFIX/.bootstrap.lock"
+sleep 0.1 & _dead=$!
+wait "$_dead" 2>/dev/null
+printf '%s\n' "$_dead" > "$PREFIX/.bootstrap.lock/pid"
+run_rc sh "$INSTALL_SH" --base-url "file://$SERVE" --version test --prefix "$PREFIX"
+if [ "$RC" = "0" ] && [ -x "$PREFIX/bin/aes" ]; then case "$OUT" in *"reclaimed a stale bootstrap lock"*) ok "stale lock with a dead pid is reclaimed" ;; *) bad "stale lock with a dead pid is reclaimed" "$OUT" ;; esac; else bad "stale lock with a dead pid is reclaimed" "exit $RC: $OUT"; fi
+if [ ! -e "$PREFIX/.bootstrap.lock" ]; then ok "reclaimed lock is cleaned up after success"; else bad "reclaimed lock is cleaned up after success" "lock remains"; fi
 
 RC=0; OUT=$(cd "$WORK" && sh "$INSTALL_SH" --base-url "file://$SERVE" --version test --prefix relp 2>&1) || RC=$?
 # The hint must name the physical directory the binary landed in. $WORK is

@@ -661,12 +661,53 @@ main() {
     fi
 
     # One bootstrap at a time per prefix. mkdir is atomic on POSIX, which
-    # makes it a lock that needs no flock binary.
+    # makes it a lock that needs no flock binary. The lock is pid-aware:
+    # a holder that died without cleanup (hard kill, power loss) must
+    # not block the resume command until a human deletes the lock by
+    # hand — the one-command promise is that re-running the command
+    # is the whole recovery (retest C-1).
     LOCK_DIR="$PREFIX/.bootstrap.lock"
     if ! mkdir "$LOCK_DIR" 2>/dev/null; then
-        _pid=$(cat "$LOCK_DIR/pid" 2>/dev/null || printf 'unknown')
-        LOCK_DIR=""
-        die_code 1 "another aes bootstrap is already running for $PREFIX (pid $_pid). Wait for it to finish; if it is stale, remove $PREFIX/.bootstrap.lock and run the same command again."
+        _pid=$(cat "$LOCK_DIR/pid" 2>/dev/null || printf '')
+        case "$_pid" in
+            ''|*[!0-9]*)
+                # The holder may be between its mkdir and writing its
+                # pid. Give it a moment and read again before judging
+                # the lock stale.
+                sleep 1 2>/dev/null || true
+                _pid=$(cat "$LOCK_DIR/pid" 2>/dev/null || printf '')
+                ;;
+        esac
+        _alive=0
+        case "$_pid" in
+            ''|*[!0-9]*) ;;
+            *)
+                # kill -0 alone misses a holder owned by another user
+                # (EPERM reads as dead); /proc and ps answer for those.
+                if kill -0 "$_pid" 2>/dev/null || [ -d "/proc/$_pid" ] || ps -p "$_pid" >/dev/null 2>&1; then
+                    _alive=1
+                fi
+                ;;
+        esac
+        if [ "$_alive" = "1" ]; then
+            LOCK_DIR=""
+            die_code 1 "another aes bootstrap is already running for $PREFIX (pid $_pid). Wait for it to finish, then run the same command again."
+        fi
+        # Stale lock. Reclaim by atomic rename: only one reclaimer
+        # wins the mv, so two processes racing to reclaim cannot both
+        # end up holding the lock. A loser, or a fresh starter that
+        # took the lock in the gap, refuses as a live holder would.
+        _stale="$LOCK_DIR.stale.$$"
+        if ! mv "$LOCK_DIR" "$_stale" 2>/dev/null; then
+            LOCK_DIR=""
+            die_code 1 "another aes bootstrap is already running for $PREFIX. Wait for it to finish, then run the same command again."
+        fi
+        rm -rf "$_stale"
+        if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+            LOCK_DIR=""
+            die_code 1 "another aes bootstrap is already running for $PREFIX. Wait for it to finish, then run the same command again."
+        fi
+        log "aes: reclaimed a stale bootstrap lock (previous pid ${_pid:-unknown} is not running)"
     fi
     printf '%s\n' "$$" > "$LOCK_DIR/pid" 2>/dev/null || true
 
