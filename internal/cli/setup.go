@@ -113,6 +113,11 @@ type summaryOutput struct {
 	// PrivilegedCommands is every privileged command the run needed,
 	// in execution order, printed before any of them ran.
 	PrivilegedCommands []string `json:"privileged_commands,omitempty"`
+	// SudoNoCache reports that sudo accepted the password but does not
+	// cache credentials (timestamp_timeout=0), so privileged commands
+	// may have asked again during the run. The machine's policy, named
+	// rather than left for the user to infer from repeated prompts.
+	SudoNoCache bool `json:"sudo_no_cache,omitempty"`
 	// EnvLinked reports whether the shell rc now sources env.sh.
 	EnvLinked bool `json:"env_linked,omitempty"`
 	// ShellRC is the interactive rc file that was linked, when one was.
@@ -363,6 +368,7 @@ func runSetup(ctx context.Context, app *App, f *Flags, extra any, args []string)
 	sum.Interrupted = interrupted
 	if batch != nil {
 		sum.PrivilegedCommands = batch.commands
+		sum.SudoNoCache = batch.noCredentialCache
 	}
 
 	// The smoke pass re-verifies every installed-or-present tool and prints
@@ -1394,6 +1400,10 @@ func printSummary(app *App, sum summaryOutput) {
 	if sum.EnvPath != "" {
 		fmt.Fprintf(app.Out, "\nenvironment: %s\n", sum.EnvPath)
 		fmt.Fprintf(app.Out, "activate it with:  . %s\n", sum.EnvPath)
+	}
+
+	if sum.SudoNoCache {
+		fmt.Fprintf(app.Out, "\nnote: %s\n", sudoNoCacheWarning)
 	}
 
 	// A manual step is printed before the run exits, because exit 5 means

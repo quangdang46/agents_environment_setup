@@ -374,6 +374,30 @@ func (p *PackageInstaller) ValidateSudo(ctx context.Context) error {
 	return nil
 }
 
+// SudoCacheWorks reports whether sudo credentials, once established,
+// are actually cached: `sudo -n true` succeeds without a prompt. It is
+// the probe that separates "sudo-once" from a machine whose sudoers
+// sets `timestamp_timeout=0`, where `sudo -v` succeeds and the very
+// next command asks again. The probe runs with the same TTY stdin
+// ValidateSudo used, because tty_tickets keys the cache to the
+// terminal: probing without it would report a working cache as
+// absent on machines that key by tty.
+func (p *PackageInstaller) SudoCacheWorks(ctx context.Context) bool {
+	if p.root() {
+		return true
+	}
+	opts := exec.Options{Timeout: defaultPrivilegeTimeout}
+	if p.TTY != nil {
+		opts.StdinFile = p.TTY
+	}
+	_, err := p.privilegedOpts(ctx, "sudo -n true", exec.Authorization{
+		Confirmed:      true,
+		NonInteractive: true,
+		Reason:         "check whether sudo caches credentials",
+	}, opts)
+	return err == nil
+}
+
 // StartKeepalive refreshes the sudo credential cache on an interval
 // until the returned stop function is called, so a long run does not
 // stop halfway through to ask for a password it already proved. The
@@ -382,7 +406,9 @@ func (p *PackageInstaller) ValidateSudo(ctx context.Context) error {
 //
 // A sudoers `timestamp_timeout=0` defeats the refresh by design; the
 // run then asks per command, which is the machine's stated policy, not
-// a failure of this mechanism.
+// a failure of this mechanism. The run says so out loud (see
+// SudoCacheWorks) rather than letting the user wonder why the
+// one-password promise did not hold.
 func (p *PackageInstaller) StartKeepalive(ctx context.Context) func() {
 	if p.root() {
 		return func() {}
