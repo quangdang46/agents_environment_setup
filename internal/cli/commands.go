@@ -47,6 +47,16 @@ type toolReport struct {
 	Path      string `json:"path,omitempty"`
 	Installed bool   `json:"installed"`
 	Tested    bool   `json:"tested"`
+	// ShadowedBy names a same-named binary earlier on PATH that does not
+	// answer the version probe, while Path does. It rides along in JSON so a
+	// CI consumer can tell "verified, but a plain shell runs something else"
+	// from a clean verify — the two want different responses.
+	ShadowedBy         string `json:"shadowed_by,omitempty"`
+	ShadowedProbeError string `json:"shadowed_probe_error,omitempty"`
+	// ProbeError is why the version could not be read, when it could not.
+	// Doctor's unknown anomaly is unactionable without it: "could not be
+	// read" does not distinguish a usage error from a permission refusal.
+	ProbeError string `json:"probe_error,omitempty"`
 }
 
 // report describes one tool as it is on the machine this App is running on.
@@ -59,17 +69,45 @@ type toolReport struct {
 func report(t *manifest.Tool, st *state.Store, tgt verifier.Target) toolReport {
 	res := verifier.VerifyIn(tgt, t)
 	row := toolReport{
-		Name:     t.Name,
-		Category: t.Category,
-		Status:   string(res.Status),
-		Version:  res.Version,
-		Path:     res.Path,
-		Tested:   t.Tested,
+		Name:               t.Name,
+		Category:           t.Category,
+		Status:             string(res.Status),
+		Version:            res.Version,
+		Path:               res.Path,
+		Tested:             t.Tested,
+		ShadowedBy:         res.ShadowedBy,
+		ShadowedProbeError: res.ShadowedProbeError,
+		ProbeError:         res.ProbeError,
 	}
 	if st != nil {
 		_, row.Installed = st.Get(t.Name)
 	}
 	return row
+}
+
+// shadowWarning is the one wording for a PATH shadow, shared by verify,
+// doctor, and setup's summary so the three cannot drift into naming
+// different binaries or different remedies.
+//
+// The remedy names both directories because the fix is a PATH decision the
+// user owns: aes verified the later binary, but a shell that has not sourced
+// ~/.aes/env.sh still resolves the name to the shadowing one. Removing the
+// shadowing binary and reordering PATH are the two moves that change that;
+// reinstalling the tool is not, and the message must not send the reader
+// there — reinstalling is what the old unknown verdict already made setup do
+// on every run.
+func shadowWarning(name, shadowedBy, shadowedProbeError, path, version string) string {
+	return fmt.Sprintf("%s is shadowed by %s, which does not answer its version probe (%s); verified %s %s instead — remove the shadowing binary or move %s after %s on PATH",
+		name, shadowedBy, probeErrorSummary(shadowedProbeError), path, version,
+		filepath.Dir(shadowedBy), filepath.Dir(path))
+}
+
+// probeErrorSummary flattens a probe error to one line for a warning. The
+// verifier's ProbeError is "command failed with exit code 2" plus the cause
+// on a second line; the cause is the actionable half, so both are kept and
+// joined rather than truncating to the first line.
+func probeErrorSummary(s string) string {
+	return strings.TrimSpace(strings.ReplaceAll(s, "\n", ": "))
 }
 
 // selectTools returns the named tools, or the whole catalog when args is
@@ -133,6 +171,16 @@ func runList(ctx context.Context, app *App, f *Flags, extra any, args []string) 
 	if err != nil {
 		return err
 	}
+
+	// The same strategy directories verify puts on PATH: list derives its
+	// statuses from the same verifier, and a list that cannot find what
+	// verify finds reports a working environment as missing.
+	restores := binOnPathForStrategies(app, strategiesOf(rc, tools))
+	defer func() {
+		for i := len(restores) - 1; i >= 0; i-- {
+			restores[i]()
+		}
+	}()
 
 	rows := make([]toolReport, 0, len(tools))
 	for _, t := range tools {
@@ -254,6 +302,15 @@ func runVerify(ctx context.Context, app *App, f *Flags, extra any, args []string
 	for _, name := range failure.Unknown {
 		fmt.Fprintf(app.Err, "aes: warning: %s declares a minimum but its version could not be read\n", name)
 	}
+	// A shadowed tool verifies, so it is not a failure — but the name still
+	// resolves to the impostor in a shell that has not sourced env.sh, and
+	// a silent ok would leave the user running a different program than the
+	// one this command just verified.
+	for _, r := range rows {
+		if r.ShadowedBy != "" {
+			fmt.Fprintf(app.Err, "aes: warning: %s\n", shadowWarning(r.Name, r.ShadowedBy, r.ShadowedProbeError, r.Path, r.Version))
+		}
+	}
 	if len(failure.Missing) > 0 || len(failure.Stale) > 0 {
 		return &verifyGateError{failure: failure}
 	}
@@ -282,6 +339,16 @@ const (
 	// else in the user's shell rc. The binary is real and the check passed;
 	// what the user's shell runs is not it.
 	driftShadowed driftKind = "shadowed"
+	// driftPathShadowed is a tool whose name resolves on PATH to a binary
+	// that does not answer the version probe, while a later same-named
+	// binary does. Distinct from driftShadowed because the remedy is a PATH
+	// decision, not an rc edit.
+	driftPathShadowed driftKind = "path-shadowed"
+	// driftUnknown is a present tool with a declared minimum whose version
+	// could not be read. The spec makes this a doctor anomaly: setup treats
+	// it as a warning so one flaky probe cannot block the run, and doctor is
+	// where it stays visible.
+	driftUnknown driftKind = "unknown"
 )
 
 // finding is one line of `aes doctor` output.
@@ -320,10 +387,24 @@ func runDoctor(ctx context.Context, app *App, f *Flags, extra any, args []string
 		}
 	}
 
+	// Doctor verifies the whole catalog, so it needs the same strategy
+	// directories on PATH that verify reconstructs — without them it reports
+	// go/npm/cargo tools as missing on a healthy machine, and its drift
+	// findings would be about doctor's own search path.
+	var supported []*manifest.Tool
 	for _, t := range rc.Catalog.All() {
-		if !rc.Host.Supports(t) {
-			continue
+		if rc.Host.Supports(t) {
+			supported = append(supported, t)
 		}
+	}
+	restores := binOnPathForStrategies(app, strategiesOf(rc, supported))
+	defer func() {
+		for i := len(restores) - 1; i >= 0; i-- {
+			restores[i]()
+		}
+	}()
+
+	for _, t := range supported {
 		r := report(t, st, rc.target())
 		switch {
 		case r.Installed && verifier.Status(r.Status) == verifier.StatusMissing:
@@ -337,6 +418,22 @@ func runDoctor(ctx context.Context, app *App, f *Flags, extra any, args []string
 			// Informational, not an error: a tool the user installed some
 			// other way is not a broken machine.
 			add("info", driftUnmanaged, r.Name, "present on this machine but not tracked by aes")
+		}
+		// Independent of the drift switch: a shadowed tool can be installed
+		// and current, and the shadow is still the reason a plain shell runs
+		// a different program than the one aes verified. A warning, not an
+		// error — the AES environment works; the name resolution outside it
+		// is the user's PATH decision to make.
+		if r.ShadowedBy != "" {
+			add("warning", driftPathShadowed, r.Name,
+				shadowWarning(r.Name, r.ShadowedBy, r.ShadowedProbeError, r.Path, r.Version))
+		}
+		if verifier.Status(r.Status) == verifier.StatusUnknown {
+			msg := "declares a minimum but its version could not be read"
+			if s := probeErrorSummary(r.ProbeError); s != "" {
+				msg += " (" + s + ")"
+			}
+			add("warning", driftUnknown, r.Name, msg)
 		}
 	}
 	addEnvFindings(app, rc, add)

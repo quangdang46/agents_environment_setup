@@ -497,6 +497,13 @@ func setupOneInner(ctx context.Context, app *App, rc *runContext, store *state.S
 	res.Version = current.Version
 	if current.Status == verifier.StatusOK {
 		res.Status = outcomePresent
+		// Present and verified, but the name resolves to an impostor in a
+		// shell that has not sourced env.sh. The run converges — the tool
+		// aes is responsible for works — and the warning is what stops the
+		// convergence from reading as "nothing is wrong anywhere".
+		if current.ShadowedBy != "" {
+			res.Warning = append(res.Warning, shadowWarning(tool.Name, current.ShadowedBy, current.ShadowedProbeError, current.Path, current.Version))
+		}
 		// A tool that verifies is recorded even if state forgot it, so the
 		// cache converges toward the truth.
 		if !f.DryRun {
@@ -723,6 +730,13 @@ func setupOneInner(ctx context.Context, app *App, rc *runContext, store *state.S
 	// 7: state, only now.
 	res.Status = outcomeInstalled
 	res.Version = after.Version
+	if after.ShadowedBy != "" {
+		// The install verified against the binary aes just placed, and a
+		// same-named impostor still owns the name earlier on PATH. Naming it
+		// here is the difference between a converged run and a user who
+		// opens a fresh shell, runs the impostor, and concludes setup lied.
+		res.Warning = append(res.Warning, shadowWarning(tool.Name, after.ShadowedBy, after.ShadowedProbeError, after.Path, after.Version))
+	}
 	recordInstalled(store, tool, target, after.Version)
 	return res
 }
