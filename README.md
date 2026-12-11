@@ -10,7 +10,7 @@
 ![Go](https://img.shields.io/badge/Go-1.26-00ADD8.svg)
 ![License](https://img.shields.io/badge/License-MIT-blue.svg)
 ![Release](https://img.shields.io/github/v/release/quangdang46/agents_environment_setup?include_prereleases)
-![Catalog](https://img.shields.io/badge/catalog-67%20verified-brightgreen.svg)
+![Catalog](https://img.shields.io/badge/catalog-68%20verified-brightgreen.svg)
 
 </div>
 
@@ -341,8 +341,9 @@ changes your machine without showing you is not a diagnostic.
 ## What gets installed
 
 `aes setup` with no flags installs every tool the catalog marks
-`default: true`. In v0.1.1 that is the same **67** tools marked
-`tested: true`; there are no profiles, and the default set *is* the selection.
+`default: true` — **67** tools, of **68** marked `tested: true` (`hex` is
+tested on darwin/arm64 but deliberately not in the default set). There are
+no profiles, and the default set *is* the selection.
 
 ```yaml
 name: ripgrep
@@ -359,13 +360,14 @@ A tool marked `default: true` but not `tested: true` is a contradiction the
 catalog tests refuse (I15). Only verified tools are installed by default.
 
 **Per-host scope.** The resolver skips a tool that is `tested: true` but not
-proven on this platform. Counted from `tools/*/*/tool.yaml` on 2026-10-24:
+proven on this platform. Counted from `tools/*/*/tool.yaml` (default tools
+whose `tested_on` names the host):
 
 | Host | Default tools proven here |
 |---|---:|
 | `darwin/arm64` | 54 |
 | `linux/amd64` | 63 |
-| `linux/arm64` | 32 |
+| `linux/arm64` | 35 |
 | `darwin/amd64` | 0 |
 
 On an Intel Mac the default set therefore resolves to zero actions. That is
@@ -497,13 +499,15 @@ This is an active, pre-1.0 project. Stated plainly:
   checksum-verified binary; `aes setup` then installs and verifies the default
   set end to end.
 - **69 tools in the catalog, 68 `tested: true` and 67 `default: true`.** The one
-  exception is `pi`: it installs from npm and then dies, because every
-  published version requires `node >= 22.19` and Ubuntu 24.04 ships 18.19.1.
-  It stays in the catalog at `tested: false` rather than being excluded.
+  exception is `pi`: every published version requires `node >= 22.19`, which
+  Ubuntu 24.04's distro Node (18.19.1) cannot run. The `node` tool now
+  installs NodeSource Node 22 on linux, so the runtime blocker is gone;
+  `pi` stays at `tested: false` until both proof layers pass on that build.
   (`hex` is proven on `darwin/arm64` only — its cask refuses other
   architectures — and is not in the default set.)
 - **The proof is per platform, and the scope is narrow.** Counted from the
-  manifests: 55 tools proven on `darwin/arm64`, 63 on `linux/amd64`, 32 on
+  manifests (`tested_on` entries, including the non-default `hex`): 55 tools
+  proven on `darwin/arm64`, 63 on `linux/amd64`, 35 on
   `linux/arm64`, none on `darwin/amd64`. The release ships a `darwin/amd64`
   binary of `aes` itself, but no catalog tool has been proven on Intel macOS.
 - **`vault` can be refused inside a container for an environmental reason.**

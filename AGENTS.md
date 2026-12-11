@@ -105,8 +105,9 @@ probe that names `/tmp`, `/var/tmp` or `/dev/shm`.
 
 **A checksum is checked against the bytes the URL serves today, not against a file the
 publisher wrote.** `scripts/release_probe.py` reads the release's own `.sha256` sidecar, and a
-re-uploaded asset leaves that sidecar describing bytes that are no longer there. Eight of 198
-coordinates were wrong on 2026-09-30, three of them on `tested: true` tools in the default
+re-uploaded asset leaves that sidecar describing bytes that are no longer there. Eight
+coordinates (198 total at the time; `audit_catalog.py` computes the current count — 155 at
+the 2026-12-11 audit) were wrong on 2026-09-30, three of them on `tested: true` tools in the default
 set. `scripts/audit_catalog.py` checks every coordinate against the digest GitHub reports
 at the tag the manifest **pins**, and exits 1 on a mismatch. Run it before believing a catalog
 change.
