@@ -73,8 +73,9 @@ func buildPrivilegeBatch(ctx context.Context, app *App, rc *runContext, store *s
 		if seen && current.Status == verifier.StatusOK {
 			continue
 		}
-		drifted := seen && current.Status == verifier.StatusMissing
-		if _, recorded := store.Get(a.Tool); recorded && drifted && !f.Force {
+		_, recorded := store.Get(a.Tool)
+		drifted := recorded && seen && current.Status == verifier.StatusMissing
+		if drifted && !f.Force {
 			continue
 		}
 		action := installer.Action{

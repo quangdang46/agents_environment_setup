@@ -81,6 +81,8 @@ type toolSpec struct {
 	// `links:` under the tool's own name. The file is created by the harness,
 	// like an app bundle some other installer placed.
 	linkTarget string
+	// deps names tools this one depends on, emitted as `dependencies:`.
+	deps []string
 }
 
 func newSetupHarness(t *testing.T, specs ...toolSpec) *setupHarness {
@@ -119,6 +121,9 @@ func newSetupHarness(t *testing.T, specs ...toolSpec) *setupHarness {
 		}
 		content := "name: " + s.name + "\ndescription: fixture " + s.name + "\ncategory: " + s.category +
 			"\nprovides: [" + s.provides + "]\n" + verify
+		if len(s.deps) > 0 {
+			content += "dependencies: [" + strings.Join(s.deps, ", ") + "]\n"
+		}
 		if s.isDefault {
 			content += "default: true\n"
 		}

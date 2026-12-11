@@ -111,8 +111,15 @@ type summaryOutput struct {
 	PrivilegedCommands []string `json:"privileged_commands,omitempty"`
 	// EnvLinked reports whether the shell rc now sources env.sh.
 	EnvLinked bool `json:"env_linked,omitempty"`
-	// ShellRC is the rc file that was linked, when one was.
+	// ShellRC is the interactive rc file that was linked, when one was.
 	ShellRC string `json:"shell_rc,omitempty"`
+	// LoginShellRC is the login startup file that was linked (.profile,
+	// .bash_profile or .zprofile) — the file a login shell actually
+	// reads, which is not the interactive rc.
+	LoginShellRC string `json:"login_shell_rc,omitempty"`
+	// FreshShellOK reports the fresh-login-shell smoke: a new login
+	// shell, started with an empty environment, finds aes on PATH.
+	FreshShellOK bool `json:"fresh_shell_ok,omitempty"`
 	// EnvError records an env.sh or shell-link failure. Either one
 	// makes the run not-OK: tools installed into a shell that cannot
 	// find them are not a finished setup, whatever the installs did.
@@ -411,21 +418,38 @@ func runSetup(ctx context.Context, app *App, f *Flags, extra any, args []string)
 	// exactly that. Every other link failure means the new shell will
 	// not find the tools, which is a failed setup.
 	if !f.DryRun && sum.EnvPath != "" {
-		rcPath, rcErr := shellRCPath()
+		linked, linkErr := linkShellRC(app, sum.EnvPath)
 		switch {
-		case rcErr != nil && errors.Is(rcErr, ErrUnsupportedShell):
-			fmt.Fprintf(app.Err, "aes: warning: could not link the shell rc: %v\n     Source %s from your shell's startup file to use the installed tools.\n", rcErr, sum.EnvPath)
-		case rcErr != nil:
-			sum.EnvError = fmt.Sprintf("could not link the shell rc: %v", rcErr)
+		case errors.Is(linkErr, ErrUnsupportedShell):
+			fmt.Fprintf(app.Err, "aes: warning: could not link the shell rc: %v\n     Source %s from your shell's startup file to use the installed tools.\n", linkErr, sum.EnvPath)
+		case linkErr != nil:
+			sum.EnvError = fmt.Sprintf("could not link the shell rc: %v", linkErr)
 			fmt.Fprintf(app.Err, "aes: %s\n", sum.EnvError)
 		default:
-			if err := linkShellRC(app, sum.EnvPath); err != nil {
-				sum.EnvError = fmt.Sprintf("could not link the shell rc: %v", err)
-				fmt.Fprintf(app.Err, "aes: %s\n", sum.EnvError)
-			} else {
-				sum.EnvLinked = true
-				sum.ShellRC = rcPath
+			sum.EnvLinked = true
+			if len(linked) > 0 {
+				sum.ShellRC = linked[0]
 			}
+			if len(linked) > 1 {
+				sum.LoginShellRC = linked[1]
+			}
+		}
+	}
+
+	// Fresh-shell smoke: prove the environment a NEW login shell gets
+	// actually works, by starting one with an empty environment and
+	// asking it to find aes. The in-process smoke above cannot see
+	// this class of failure — it runs with the PATH setup already
+	// arranged — and a login shell that cannot find the tools is the
+	// difference between "installed" and "usable". A failure here is
+	// a failed setup (exit 6): the one command promised a working
+	// environment, not a directory of binaries.
+	if !f.DryRun && sum.EnvLinked {
+		ok, detail := freshShellSmoke(ctx, app)
+		sum.FreshShellOK = ok
+		if !ok {
+			sum.EnvError = "fresh login shell check failed: " + detail
+			fmt.Fprintf(app.Err, "aes: %s\n", sum.EnvError)
 		}
 	}
 
@@ -774,13 +798,19 @@ func setupOneInner(ctx context.Context, run *setupRun, a resolver.Action, onStar
 
 	// Stale and drifted both mean the action is needed, but --force governs
 	// whether a *drift* may be corrected silently.
-	drifted := current.Status == verifier.StatusMissing
+	//
+	// Drift is state-records-it AND binary-gone. A binary that is
+	// simply absent on a machine that never recorded it is a first
+	// install, not drift — deriving "repair" from absence alone made
+	// every first apt install a --reinstall.
+	_, recorded := store.Get(a.Tool)
+	drifted := recorded && current.Status == verifier.StatusMissing
 	// The drift gate does not depend on the output mode: --json is a
 	// rendering choice, and a run that repairs drift under --json but
 	// refuses without it has two behaviours for one command. Without
 	// --force the spec's answer is report and exit 6; the resume
 	// command carries --force so following it repairs.
-	if _, recorded := store.Get(a.Tool); recorded && drifted && !f.Force {
+	if drifted && !f.Force {
 		res.Status = outcomeFailed
 		res.Drifted = true
 		res.Error = "state records it as installed but the binary is gone; re-run with --force"
