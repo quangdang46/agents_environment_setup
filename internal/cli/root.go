@@ -386,11 +386,32 @@ var Version = "dev"
 // commands is the full command tree. Lifecycle commands are appended from
 // their own file so the tree stays readable and the split between the two
 // meanings lives next to the code that implements it.
+// scopeFlags are the verify/doctor scope spellings beyond the shared
+// --only/--exclude. They are command-specific because they name what
+// those two commands judge; on setup they would be meaningless.
+//
+// --all audits the whole applicable catalog. --default names the
+// platform's default setup selection explicitly — the scope a bare
+// verify already uses, spelled out for callers (bootstrap phase 6)
+// that must assert exactly the selection a setup run installed and
+// nothing a previous run tracked.
+type scopeFlags struct {
+	All     bool
+	Default bool
+}
+
+func registerScopeFlags(fs *flag.FlagSet) any {
+	f := &scopeFlags{}
+	fs.BoolVar(&f.All, "all", false, "verify/doctor: audit the whole applicable catalog")
+	fs.BoolVar(&f.Default, "default", false, "verify/doctor: judge the default setup selection")
+	return f
+}
+
 var commands = []*Command{
 	{Name: "setup", Summary: "install a complete, verified AI coding environment", Run: runSetup},
 	{Name: "list", Summary: "list catalog tools and their verified status", Run: runList},
-	{Name: "verify", Summary: "check tools without changing anything", Run: runVerify},
-	{Name: "doctor", Summary: "report environment health and drift", Run: runDoctor},
+	{Name: "verify", Summary: "check tools without changing anything", Register: registerScopeFlags, Run: runVerify},
+	{Name: "doctor", Summary: "report environment health and drift", Register: registerScopeFlags, Run: runDoctor},
 	{
 		Name:     "env",
 		Summary:  "print or write the environment file",
@@ -628,6 +649,8 @@ func (a *App) writeHelp(w io.Writer) {
 	fmt.Fprintf(w, "  --force            repair state that disagrees with reality\n")
 	fmt.Fprintf(w, "  --only <tool>      resolve only this tool (repeatable)\n")
 	fmt.Fprintf(w, "  --exclude <tool>   skip this tool (repeatable)\n")
+	fmt.Fprintf(w, "  --all              verify/doctor: audit the whole applicable catalog\n")
+	fmt.Fprintf(w, "  --default          verify/doctor: judge the default setup selection\n")
 	fmt.Fprintf(w, "  --allow-unproven  proceed with tools proven only on another platform\n")
 	fmt.Fprintf(w, "  --verbose          more detail\n")
 	fmt.Fprintf(w, "  --quiet            suppress progress output on stderr\n")

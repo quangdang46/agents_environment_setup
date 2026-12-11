@@ -74,6 +74,12 @@ type toolSpec struct {
 	// isDefault marks the tool `default: true`, which is the catalog's way of
 	// saying "installed when no tool is named".
 	isDefault bool
+	// testedOn, when set, emits `tested: true` with this single
+	// tested_on entry — the proven-elsewhere shape the resolver
+	// skips on hosts the entry does not name.
+	testedOn string
+	// testedFalse emits `tested: false` explicitly.
+	testedFalse bool
 	// strategyName overrides the install strategy, defaulting to go.
 	strategyName string
 	// noBinary makes the recording installer succeed WITHOUT writing the
@@ -145,6 +151,12 @@ func newSetupHarness(t *testing.T, specs ...toolSpec) *setupHarness {
 		}
 		if s.isDefault {
 			content += "default: true\n"
+		}
+		if s.testedOn != "" {
+			content += "tested: true\ntested_on:\n  - " + s.testedOn + "\n"
+		}
+		if s.testedFalse {
+			content += "tested: false\n"
 		}
 		if s.linkTarget != "" {
 			// Declared on BOTH platforms, because the harness must assert the

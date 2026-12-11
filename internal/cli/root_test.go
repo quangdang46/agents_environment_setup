@@ -313,8 +313,10 @@ func TestJSONStdoutHasNoProse(t *testing.T) {
 	h := newHarness(t, [3]string{"demo", "utility", "go"})
 
 	// The tool's binary is absent, so verify fails. stdout must still be
-	// exactly one parseable document on the failure path.
-	if got := h.run("verify", "--json"); got != ExitVerifyFailed {
+	// exactly one parseable document on the failure path. The tool is
+	// named explicitly: bare verify judges the default selection, and
+	// this fixture's demo is not in it.
+	if got := h.run("verify", "demo", "--json"); got != ExitVerifyFailed {
 		t.Fatalf("exit = %d, want %d", got, ExitVerifyFailed)
 	}
 

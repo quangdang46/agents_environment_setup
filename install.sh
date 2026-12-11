@@ -493,12 +493,16 @@ run_setup() {
     # re-derive the answer in fresh processes against the linked
     # environment, which is the claim "a new terminal works" rests on.
     # The scope flags are the same ones setup received, so the assert
-    # covers exactly what was installed — no more, no less.
+    # covers exactly what was installed — no more, no less. When setup
+    # ran bare, --default spells that selection explicitly: a bare
+    # doctor also judges tools earlier runs tracked, and phase 6 must
+    # not fail this run for a previous run's drift.
     if [ "$_rc" = "0" ] && [ "$DRY_RUN" = "0" ]; then
         step "verifying the installed selection"
         _verify_rc=0
         set -- verify
         [ "$ALLOW_UNPROVEN" = "1" ] && set -- "$@" --allow-unproven
+        if [ -z "$ONLY_LIST" ] && [ -z "$EXCLUDE_LIST" ]; then set -- "$@" --default; fi
         for _t in $ONLY_LIST; do set -- "$@" --only "$_t"; done
         for _t in $EXCLUDE_LIST; do set -- "$@" --exclude "$_t"; done
         HOME="$HOME_DIR" AES_HOME="$PREFIX" PATH="$BIN_DIR:$PATH" "$DEST" "$@" </dev/null || _verify_rc=$?
@@ -508,6 +512,7 @@ run_setup() {
         else
             set -- doctor
             [ "$ALLOW_UNPROVEN" = "1" ] && set -- "$@" --allow-unproven
+            if [ -z "$ONLY_LIST" ] && [ -z "$EXCLUDE_LIST" ]; then set -- "$@" --default; fi
             for _t in $ONLY_LIST; do set -- "$@" --only "$_t"; done
             for _t in $EXCLUDE_LIST; do set -- "$@" --exclude "$_t"; done
             HOME="$HOME_DIR" AES_HOME="$PREFIX" PATH="$BIN_DIR:$PATH" "$DEST" "$@" </dev/null || _verify_rc=$?

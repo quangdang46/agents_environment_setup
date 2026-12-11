@@ -536,6 +536,16 @@ if grep -q 'doctor args: doctor --only jq' "$FAKE_LOG"; then ok "phase 6 doctors
 if grep -q 'sudo called' "$FAKE_LOG"; then bad "bootstrap itself never calls sudo" "$(cat "$FAKE_LOG")"; else ok "bootstrap itself never calls sudo"; fi
 case "$OUT" in *"Done — your AI coding environment is ready"*) ok "--yes prints the plain-language done summary" ;; *) bad "--yes prints the plain-language done summary" "$OUT" ;; esac
 
+# A bare one-liner (no --only/--exclude) asserts the default selection
+# explicitly: phase 6 must name --default so a bare doctor's tracked
+# widening cannot fail this run for a previous run's drift (C-2).
+FAKE_LOG="$WORK/fake-default.log"; : > "$FAKE_LOG"
+PREFIX="$WORK/chain-default"
+RC=0; OUT=$(FAKE_LOG="$FAKE_LOG" FAKE_SETUP_RC=0 PATH="$FAKESUDO:$PATH" sh "$INSTALL_SH" --base-url "file://$FAKESRV" --version test --prefix "$PREFIX" --non-interactive 2>&1) || RC=$?
+if [ "$RC" = "0" ]; then ok "bare chain exits 0"; else bad "bare chain exits 0" "exit $RC: $OUT"; fi
+if grep -q 'verify args: verify --default' "$FAKE_LOG"; then ok "phase 6 verifies the default selection explicitly"; else bad "phase 6 verifies the default selection explicitly" "$(cat "$FAKE_LOG")"; fi
+if grep -q 'doctor args: doctor --default' "$FAKE_LOG"; then ok "phase 6 doctors the default selection explicitly"; else bad "phase 6 doctors the default selection explicitly" "$(cat "$FAKE_LOG")"; fi
+
 FAKE_LOG="$WORK/fake-ni.log"; : > "$FAKE_LOG"
 PREFIX="$WORK/chain-ni"
 RC=0; OUT=$(FAKE_LOG="$FAKE_LOG" FAKE_SETUP_RC=5 PATH="$FAKESUDO:$PATH" sh "$INSTALL_SH" --base-url "file://$FAKESRV" --version test --prefix "$PREFIX" --non-interactive --only jq 2>&1) || RC=$?

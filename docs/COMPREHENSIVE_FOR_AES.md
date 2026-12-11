@@ -345,6 +345,12 @@ aes/
 - `--yes` / `--non-interactive`: no prompts, fully deterministic
 - `--json`: machine-parseable output
 - `doctor`: detects drift (state says installed, binary is gone)
+- `verify`/`doctor` scope: bare = the platform's default setup selection (what `aes setup`
+  installs here); positional names / `--only` / `--exclude` / `--default` name a selection
+  explicitly; `--all` audits the whole applicable catalog. Bare `doctor` additionally judges
+  tools state tracks (drift needs a record to disagree with). A tool setup correctly does
+  not install on this platform is out of scope, never "missing" — the bare gate must be
+  passable by a perfect setup run
 
 **Tests — the 10 MVP assertions:**
 1. `list` shows status derived from verify
