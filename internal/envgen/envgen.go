@@ -255,12 +255,20 @@ func Generate(tools []Tool, home string) ([]byte, error) {
 // pathEntries returns the deduplicated, sorted destination directories for
 // the given tools.
 //
+// The AES bin directory is always present, even when no github-release
+// tool is in the set: `aes` itself lives there after install, and an
+// env.sh that omits it leaves a fresh shell unable to find the very
+// command that wrote the file. Deriving its presence from whichever
+// strategies happened to be installed made that a coin flip.
+//
 // Deduplication matters because several tools commonly share a strategy, and
 // a PATH with the same directory three times is noise. Sorting is what makes
 // the output byte-identical across runs.
 func pathEntries(tools []Tool, home string) []string {
-	seen := make(map[string]bool, len(tools))
-	dirs := make([]string, 0, len(tools))
+	seen := make(map[string]bool, len(tools)+1)
+	dirs := make([]string, 0, len(tools)+1)
+	seen[aesBinDir(home)] = true
+	dirs = append(dirs, aesBinDir(home))
 	for _, t := range tools {
 		dir, ok := destinationFor(t.Strategy, home)
 		if !ok || dir == "" || seen[dir] {

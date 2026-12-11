@@ -12,6 +12,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/quangdang46/agents_environment_setup/internal/exec"
 )
 
 // retrySchedule is the fixed retry schedule for transient download
@@ -46,10 +48,11 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 //
 // Retry never touches a privilege path by construction: the retried unit is
 // http.Client.Do plus a body copy. There is no sudo, no Authorize, no
-// exec.RunAuthorized in this file. A reader tempted to "extend" retry to
-// apt-get update or brew install must not: a second attempt there is how a
-// tool ends up waiting on a prompt that nobody is there to answer (see the
-// NO-RETRY rationale on PackageInstaller).
+// exec.RunAuthorized in this file. Apt retries live in package.go and obey
+// the same boundary from the other side: they repeat only a command whose
+// privilege was already established (`sudo -n` or a validated batch), and
+// a sudo refusal is classified out before any retry is considered, so a
+// retry can never become a second prompt.
 type retrier struct {
 	delays []time.Duration
 	sleep  func(ctx context.Context, d time.Duration) error
@@ -254,6 +257,89 @@ func parseRetryAfter(v string) time.Duration {
 		return maxRetryAfter
 	}
 	return d
+}
+
+// aptTransientNeedles are output fragments that mark an apt failure as
+// worth repeating: the machine was busy or the network hiccuped, and
+// neither fact is changed by the user running the same command by hand.
+// The list is deliberately narrow — an unclassified failure repeated is
+// just the same wrong answer three times.
+var aptTransientNeedles = []string{
+	"failed to fetch",
+	"temporary failure resolving",
+	"could not resolve",
+	"connection timed out",
+	"connection reset",
+	"network is unreachable",
+	"could not get lock",
+	"unable to lock",
+	"dpkg frontend lock",
+	"hash sum mismatch",
+	"502 bad gateway",
+	"503 service unavailable",
+	"429 too many",
+	"connection refused",
+	"i/o timeout",
+}
+
+// aptTransientOutput reports whether apt/dpkg output describes a
+// transient failure.
+func aptTransientOutput(out string) bool {
+	lower := strings.ToLower(out)
+	for _, n := range aptTransientNeedles {
+		if strings.Contains(lower, n) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsTransient reports whether an install error looks transient — a lock
+// held by another process, a network failure — and therefore worth one
+// more attempt later in the run. The CLI's deferred pass uses it to
+// decide what to retry after the first sweep.
+func IsTransient(err error) bool {
+	if err == nil {
+		return false
+	}
+	return aptTransientOutput(err.Error())
+}
+
+// sudoRefusalNeedles are fragments of sudo's own refusal messages. They
+// are matched against the combined output of a failed privileged
+// command: sudo writes its diagnosis to stderr, and the command it
+// refused never ran, so its output cannot contain these by accident.
+var sudoRefusalNeedles = []string{
+	"sudo: a password is required",
+	"sudo: a terminal is required",
+	"sudo: no tty present",
+	"sudo: incorrect password",
+	"sudo: 3 incorrect password attempts",
+	"sudo: sorry, try again",
+	"is not in the sudoers file",
+	"is not allowed to execute",
+	"sudo: you are not permitted",
+}
+
+// sudoRefused reports whether a failed privileged command failed
+// because sudo refused, as opposed to the command itself failing. The
+// distinction decides exit 5 versus exit 6: only a refusal is fixed by
+// the user running the command by hand.
+func sudoRefused(res exec.Result) bool {
+	return sudoRefusedText(res.Stdout + "\n" + res.Stderr)
+}
+
+// sudoRefusedText is sudoRefused over raw output text. Callers check
+// the error's text too: the runner's Result carries sudo's stderr,
+// but an error that already wrapped that output is the same evidence.
+func sudoRefusedText(out string) bool {
+	lower := strings.ToLower(out)
+	for _, n := range sudoRefusalNeedles {
+		if strings.Contains(lower, n) {
+			return true
+		}
+	}
+	return false
 }
 
 // logRetry records one retried attempt. It is deliberately quiet on success:

@@ -30,6 +30,12 @@ const (
 	outcomeSkipped   toolOutcome = "skipped" // not supported on this host
 	outcomeFailed    toolOutcome = "failed"
 	outcomeDryRun    toolOutcome = "dry-run"
+	// outcomeSkippedBlocked is a tool that did not run because a tool it
+	// depends on failed. It is not a failure of this tool — running it
+	// would have produced a second, misleading failure on top of the
+	// real one — but the run is still incomplete, and the resume
+	// command names it.
+	outcomeSkippedBlocked toolOutcome = "skipped-blocked"
 )
 
 // toolResult records one tool's journey through the pipeline.
@@ -56,6 +62,11 @@ type toolResult struct {
 	// the reason a future failure will have nothing to roll back to — silent
 	// here means discovered during an outage.
 	Warning []string `json:"warnings,omitempty"`
+	// Drifted marks a failure caused by drift (state records the tool,
+	// the binary is gone). It never serializes; it exists so the resume
+	// command can carry --force, without which following the command
+	// reproduces the same failure forever.
+	Drifted bool `json:"-"`
 }
 
 // smokeCheck records one tool's post-install line. It is confirmation, not a
@@ -94,9 +105,31 @@ type summaryOutput struct {
 	// copy, and the report says which.
 	CatalogSource string `json:"catalog_source,omitempty"`
 	// ElapsedMs is the run's wall time in milliseconds.
-	ElapsedMs int64         `json:"elapsed_ms,omitempty"`
-	OK        bool          `json:"ok"`
-	Error     *errorPayload `json:"error,omitempty"`
+	ElapsedMs int64 `json:"elapsed_ms,omitempty"`
+	// PrivilegedCommands is every privileged command the run needed,
+	// in execution order, printed before any of them ran.
+	PrivilegedCommands []string `json:"privileged_commands,omitempty"`
+	// EnvLinked reports whether the shell rc now sources env.sh.
+	EnvLinked bool `json:"env_linked,omitempty"`
+	// ShellRC is the interactive rc file that was linked, when one was.
+	ShellRC string `json:"shell_rc,omitempty"`
+	// LoginShellRC is the login startup file that was linked (.profile,
+	// .bash_profile or .zprofile) — the file a login shell actually
+	// reads, which is not the interactive rc.
+	LoginShellRC string `json:"login_shell_rc,omitempty"`
+	// FreshShellOK reports the fresh-login-shell smoke: a new login
+	// shell, started with an empty environment, finds aes on PATH.
+	FreshShellOK bool `json:"fresh_shell_ok,omitempty"`
+	// EnvError records an env.sh or shell-link failure. Either one
+	// makes the run not-OK: tools installed into a shell that cannot
+	// find them are not a finished setup, whatever the installs did.
+	EnvError string `json:"env_error,omitempty"`
+	// Interrupted reports that a signal stopped the run. State holds
+	// everything verified before the signal; the resume command
+	// finishes the rest.
+	Interrupted bool          `json:"interrupted,omitempty"`
+	OK          bool          `json:"ok"`
+	Error       *errorPayload `json:"error,omitempty"`
 }
 
 // setupError carries the exit code a finished run should return.
@@ -112,6 +145,8 @@ func (e *setupError) Error() string {
 		return "one or more tools did not verify; run 'aes doctor' for detail"
 	case ExitNeedsPrivilege:
 		return "a privileged step must be run by hand; see the commands above"
+	case ExitInterrupted, ExitTerminated:
+		return "setup was interrupted; state holds everything verified so far — run the resume command to finish"
 	default:
 		return "setup did not complete"
 	}
@@ -127,6 +162,29 @@ func (e *setupError) ExitCode() int { return e.code }
 // verification, and the pre-install verification is what makes a re-run
 // resume rather than restart.
 func runSetup(ctx context.Context, app *App, f *Flags, extra any, args []string) error {
+	// Positional arguments name tools, exactly as --only does:
+	// `aes setup jq` is the spelling a user reaches for first, and a
+	// setup that silently ignored it installed the whole default set
+	// instead — the worst possible reading of a narrow request. A name
+	// that is also excluded is a contradiction the resolver reports as
+	// a usage error.
+	if len(args) > 0 {
+		only := make([]string, 0, len(f.Only)+len(args))
+		only = append(only, f.Only...)
+		only = append(only, args...)
+		f.Only = only
+	}
+
+	// One setup at a time per AES_HOME. The lock is held for the whole
+	// run; a dry run changes nothing and takes none.
+	if !f.DryRun {
+		release, err := acquireSetupLock(app.Home)
+		if err != nil {
+			return err
+		}
+		defer release()
+	}
+
 	rc, err := app.resolve(f)
 	if err != nil {
 		// A catalog or manifest failure aborts immediately: nothing can
@@ -217,21 +275,79 @@ func runSetup(ctx context.Context, app *App, f *Flags, extra any, args []string)
 		pr.Info("→ logging to %s", logPath)
 	}
 
+	// Pre-verify everything once. The results decide the privilege
+	// batch (a tool that already verifies needs no sudo) and are
+	// reused by the install loop, so no tool is probed twice.
+	run := &setupRun{app: app, rc: rc, store: store, f: f, pr: pr}
+	run.pre = preVerify(ctx, app, rc, actions)
+
+	// The privilege batch: every privileged command of the run,
+	// computed before any install, printed as one list, authorized
+	// once. A re-run with nothing to install computes an empty batch
+	// and asks for nothing.
+	batch, batchErrs := buildPrivilegeBatch(ctx, app, rc, store, actions, run.pre, f)
+	run.batchErr = batchErrs
+
 	if f.DryRun {
-		printDryRunPlan(app, actions, rc, f.JSON)
+		printDryRunPlan(app, actions, rc, f.JSON || f.JSONFile != "")
+		if batch != nil && len(batch.commands) > 0 {
+			out := app.Out
+			if f.JSON {
+				out = app.Err
+			}
+			fmt.Fprintln(out, "\nprivileged commands this run would execute:")
+			for i, c := range batch.commands {
+				fmt.Fprintf(out, "  %d. %s\n", i+1, c)
+			}
+		}
+	} else {
+		stopKeepalive := authorizeBatch(ctx, app, f, batch, pr)
+		defer stopKeepalive()
 	}
 	pr.Section("Installing %d tools", len(actions))
 
 	runStart := time.Now()
 	results := make([]toolResult, 0, len(actions))
+	interrupted := false
 	for i, a := range actions {
+		if ctx.Err() != nil {
+			interrupted = true
+			break
+		}
 		pr.Step(i+1, len(actions), "Installing %s", a.Tool)
+		if blockedBy := blockedDependency(rc, a.Tool, results); blockedBy != "" {
+			res := toolResult{
+				Name:   a.Tool,
+				Status: outcomeSkippedBlocked,
+				Error:  fmt.Sprintf("not run: %s, which it depends on, failed", blockedBy),
+			}
+			reportToolOutcome(pr, res)
+			results = append(results, res)
+			continue
+		}
 		// The spinner announces work that is actually about to start. It is
 		// raised by onInstallStart from inside setupOneInner, immediately
 		// before the installer runs, so a tool that is already present —
 		// which is most of a re-run — never gets told it is being
 		// installed.
-		results = append(results, setupOneTimed(ctx, app, rc, store, a, f, pr))
+		res := setupOneTimed(ctx, run, a)
+		results = append(results, res)
+		if err := run.saveProgress(res); err != nil {
+			return err
+		}
+	}
+
+	// Deferred pass: failures that look transient (a lock held by
+	// another process, a network hiccup) get one more attempt now
+	// that the rest of the run has had time to change the conditions,
+	// and tools blocked by a dependency that has since succeeded run
+	// for the first time. Everything else keeps its first verdict:
+	// retrying a deterministic failure only reprints it.
+	if !interrupted && !f.DryRun {
+		results = run.deferredPass(ctx, actions, results)
+		if ctx.Err() != nil {
+			interrupted = true
+		}
 	}
 
 	sum := summarise(results)
@@ -239,40 +355,47 @@ func runSetup(ctx context.Context, app *App, f *Flags, extra any, args []string)
 	sum.CatalogSource = rc.CatalogSource
 	sum.ElapsedMs = time.Since(runStart).Milliseconds()
 	sum.LogPath = logPath
+	sum.Interrupted = interrupted
+	if batch != nil {
+		sum.PrivilegedCommands = batch.commands
+	}
 
 	// The smoke pass re-verifies every installed-or-present tool and prints
 	// one styled line each. It is confirmation, never a second verdict: a
 	// failure here cannot change a status the install already decided, and
 	// is at most a warning (doctor will surface it as drift next run).
-	if !f.DryRun && !f.NoSmokeTest {
+	if !f.DryRun && !f.NoSmokeTest && !interrupted {
 		pr.Section("Smoke test")
 		sum.Smoke = runSmoke(ctx, app, rc, pr, results)
 	}
 
 	// The resume command is derived here, once, and consumed by both the
 	// JSON envelope and the human report — a value computed in two places
-	// will eventually disagree with itself.
-	if sum.Failed > 0 {
-		sum.ResumeCommand = buildResumeCmd(f, failedToolNames(sum.Results), sum.NeedsPrivilege)
+	// will eventually disagree with itself. It names every tool the run
+	// did not finish: failed, blocked, and — after an interrupt — the
+	// ones never reached.
+	resumeNames := unfinishedToolNames(actions, results)
+	if len(resumeNames) > 0 {
+		sum.ResumeCommand = buildResumeCmd(f, resumeNames, sum.NeedsPrivilege, anyDrifted(results))
 	}
 
-	// Persist the cache. This is easy to forget and the symptom is subtle:
-	// within a single run the in-memory store still knows everything, so
-	// idempotence tests pass and the run looks healthy — but the next
-	// process starts blind, and doctor reports every tool as unmanaged.
+	// Persist the cache. Progress was already saved after each verified
+	// tool; this final save covers entries recorded without an install
+	// (present tools) and is a no-op when nothing changed.
 	if !f.DryRun {
-		if err := store.Save(); err != nil {
+		if _, err := store.SaveIfChanged(); err != nil {
 			return fmt.Errorf("aes: could not write state: %w", err)
 		}
 	}
 
-	// 8: generate the environment. This is best-effort in the sense that a
-	// failure to write env.sh is reported, not fatal: the tools are already
-	// installed, and refusing to finish would leave the user worse off.
+	// 8: generate the environment. A failure here is a failed run, not
+	// a warning: the tools may be installed, but a shell that cannot
+	// find them is not a finished setup, and exit 0 would claim it is.
 	if !f.DryRun {
 		envPath, envErr := writeEnv(app, rc, results)
 		if envErr != nil {
-			fmt.Fprintf(app.Err, "aes: warning: could not write the environment file: %v\n", envErr)
+			sum.EnvError = fmt.Sprintf("could not write the environment file: %v", envErr)
+			fmt.Fprintf(app.Err, "aes: %s\n", sum.EnvError)
 		} else {
 			sum.EnvPath = envPath
 		}
@@ -288,21 +411,68 @@ func runSetup(ctx context.Context, app *App, f *Flags, extra any, args []string)
 	// a beginner fails. The link is guarded and backed up: it sources
 	// generated files, never inlines content into the rc, and a second run
 	// is a no-op.
+	//
+	// An unsupported shell is the one link failure that stays a
+	// warning: aes refuses to guess an rc file, the environment file
+	// exists, and the user can source it by hand — the summary says
+	// exactly that. Every other link failure means the new shell will
+	// not find the tools, which is a failed setup.
 	if !f.DryRun && sum.EnvPath != "" {
-		if err := linkShellRC(app, sum.EnvPath); err != nil {
-			fmt.Fprintf(app.Err, "aes: warning: could not link the shell rc: %v\n", err)
+		linked, linkErr := linkShellRC(app, sum.EnvPath)
+		switch {
+		case errors.Is(linkErr, ErrUnsupportedShell):
+			fmt.Fprintf(app.Err, "aes: warning: could not link the shell rc: %v\n     Source %s from your shell's startup file to use the installed tools.\n", linkErr, sum.EnvPath)
+		case linkErr != nil:
+			sum.EnvError = fmt.Sprintf("could not link the shell rc: %v", linkErr)
+			fmt.Fprintf(app.Err, "aes: %s\n", sum.EnvError)
+		default:
+			sum.EnvLinked = true
+			if len(linked) > 0 {
+				sum.ShellRC = linked[0]
+			}
+			if len(linked) > 1 {
+				sum.LoginShellRC = linked[1]
+			}
 		}
 	}
 
-	sum.OK = sum.Failed == 0 && !sum.NeedsPrivilege
-	if f.JSON {
-		if !sum.OK {
-			code := ExitVerifyFailed
-			if sum.NeedsPrivilege {
-				code = ExitNeedsPrivilege
-			}
-			sum.Error = newErrorPayload((&setupError{code: code}).Error(), code)
+	// Fresh-shell smoke: prove the environment a NEW login shell gets
+	// actually works, by starting one with an empty environment and
+	// asking it to find aes. The in-process smoke above cannot see
+	// this class of failure — it runs with the PATH setup already
+	// arranged — and a login shell that cannot find the tools is the
+	// difference between "installed" and "usable". A failure here is
+	// a failed setup (exit 6): the one command promised a working
+	// environment, not a directory of binaries.
+	if !f.DryRun && sum.EnvLinked {
+		ok, detail := freshShellSmoke(ctx, app)
+		sum.FreshShellOK = ok
+		if !ok {
+			sum.EnvError = "fresh login shell check failed: " + detail
+			fmt.Fprintf(app.Err, "aes: %s\n", sum.EnvError)
 		}
+	}
+
+	sum.OK = sum.Failed == 0 && !sum.NeedsPrivilege && sum.EnvError == "" && !interrupted &&
+		len(resumeNames) == 0
+	code := ExitOK
+	switch {
+	case interrupted:
+		code = app.interruptExitCode()
+	case sum.NeedsPrivilege:
+		code = ExitNeedsPrivilege
+	case !sum.OK:
+		code = ExitVerifyFailed
+	}
+	if !sum.OK {
+		sum.Error = newErrorPayload((&setupError{code: code}).Error(), code)
+	}
+	if f.JSONFile != "" {
+		if err := writeJSONFile(f.JSONFile, sum); err != nil {
+			return err
+		}
+		printSummary(app, sum)
+	} else if f.JSON {
 		if err := writeJSON(app.Out, sum); err != nil {
 			return err
 		}
@@ -311,13 +481,128 @@ func runSetup(ctx context.Context, app *App, f *Flags, extra any, args []string)
 	}
 
 	if !sum.OK {
-		code := ExitVerifyFailed
-		if sum.NeedsPrivilege {
-			code = ExitNeedsPrivilege
-		}
 		return &setupError{code: code}
 	}
 	return nil
+}
+
+// setupRun carries one setup invocation's shared state through the
+// per-tool pipeline: the pre-verified results the batch was computed
+// from, and the per-tool batch errors (an apt source that could not
+// be prepared) that surface when the tool's turn comes.
+type setupRun struct {
+	app      *App
+	rc       *runContext
+	store    *state.Store
+	f        *Flags
+	pr       *progress.Printer
+	pre      map[string]verifier.Result
+	batchErr map[string]error
+}
+
+// saveProgress persists state after a tool verified, so an interrupted
+// run keeps the progress it already proved. Only installed/present
+// results changed the store; everything else writes nothing.
+func (r *setupRun) saveProgress(res toolResult) error {
+	if r.f.DryRun {
+		return nil
+	}
+	if res.Status != outcomeInstalled && res.Status != outcomePresent {
+		return nil
+	}
+	if _, err := r.store.SaveIfChanged(); err != nil {
+		return fmt.Errorf("aes: could not write state: %w", err)
+	}
+	return nil
+}
+
+// blockedDependency returns the first dependency of tool that failed
+// (or was itself blocked) in results so far, or "".
+func blockedDependency(rc *runContext, tool string, results []toolResult) string {
+	t, ok := rc.Catalog.ByName(tool)
+	if !ok {
+		return ""
+	}
+	failed := map[string]bool{}
+	for _, r := range results {
+		if r.Status == outcomeFailed || r.Status == outcomeSkippedBlocked {
+			failed[r.Name] = true
+		}
+	}
+	for _, dep := range t.Dependencies {
+		if failed[dep] {
+			return dep
+		}
+	}
+	return ""
+}
+
+// deferredPass retries transient failures once and runs tools whose
+// blocking dependency has since succeeded. It walks in action order
+// and replaces results in place.
+func (r *setupRun) deferredPass(ctx context.Context, actions []resolver.Action, results []toolResult) []toolResult {
+	byName := map[string]int{}
+	for i, res := range results {
+		byName[res.Name] = i
+	}
+	for _, a := range actions {
+		if ctx.Err() != nil {
+			break
+		}
+		i, ok := byName[a.Tool]
+		if !ok {
+			continue
+		}
+		res := results[i]
+		retry := false
+		switch res.Status {
+		case outcomeFailed:
+			retry = !res.NeedsPrivilege && !res.Drifted &&
+				(installer.IsTransient(errors.New(res.Error)) || isNetworkError(res.Error))
+		case outcomeSkippedBlocked:
+			retry = blockedDependency(r.rc, a.Tool, results) == ""
+		}
+		if !retry {
+			continue
+		}
+		r.pr.Info("retrying %s", a.Tool)
+		// A retry re-verifies from scratch: the pre-run snapshot is
+		// exactly what the first attempt may have changed.
+		delete(r.pre, a.Tool)
+		results[i] = setupOneTimed(ctx, r, a)
+		_ = r.saveProgress(results[i])
+	}
+	return results
+}
+
+// unfinishedToolNames lists every tool the run did not finish: failed,
+// blocked, or never reached. The resume command is built from it.
+func unfinishedToolNames(actions []resolver.Action, results []toolResult) []string {
+	done := map[string]bool{}
+	var out []string
+	for _, r := range results {
+		done[r.Name] = true
+		if r.Status == outcomeFailed || r.Status == outcomeSkippedBlocked {
+			out = append(out, r.Name)
+		}
+	}
+	for _, a := range actions {
+		if !done[a.Tool] {
+			out = append(out, a.Tool)
+		}
+	}
+	return out
+}
+
+// anyDrifted reports whether any failure was caused by drift, which is
+// what puts --force on the resume command.
+func anyDrifted(results []toolResult) bool {
+	for _, r := range results {
+		if r.Drifted {
+			return true
+		}
+	}
+	return false
 }
 
 // explainEmptySelection says WHY a selection resolved to nothing, in terms the
@@ -393,13 +678,13 @@ func provenElsewhere(rc *runContext, names []string) []string {
 // presentation are the wrapper's job, threaded at the boundary rather than
 // through every exit. The line a user sees is derived from the outcome, so a
 // new outcome tomorrow gets some line rather than silence.
-func setupOneTimed(ctx context.Context, app *App, rc *runContext, store *state.Store, a resolver.Action, f *Flags, pr *progress.Printer) toolResult {
+func setupOneTimed(ctx context.Context, run *setupRun, a resolver.Action) toolResult {
 	start := time.Now()
-	res := setupOneInner(ctx, app, rc, store, a, f, func() {
-		pr.Spin("installing %s", a.Tool)
+	res := setupOneInner(ctx, run, a, func() {
+		run.pr.Spin("installing %s", a.Tool)
 	})
 	res.DurationMs = time.Since(start).Milliseconds()
-	reportToolOutcome(pr, res)
+	reportToolOutcome(run.pr, res)
 	return res
 }
 
@@ -415,6 +700,8 @@ func reportToolOutcome(pr *progress.Printer, res toolResult) {
 		pr.Success("%s installed (%s, %s)", res.Name, displayVersion(res.Version), elapsed)
 	case outcomeSkipped:
 		pr.Success("%s skipped (not supported here)", res.Name)
+	case outcomeSkippedBlocked:
+		pr.Warn("%s skipped: %s", res.Name, firstLine(res.Error))
 	case outcomeDryRun:
 		// The dry-run plan already named this tool; the loop stays silent so
 		// the preview is the thing a reader remembers.
@@ -466,7 +753,8 @@ func firstLine(s string) string {
 
 // setupOneInner runs the install half of the pipeline for a single action
 // and returns its outcome. It never aborts the run: containment is the point.
-func setupOneInner(ctx context.Context, app *App, rc *runContext, store *state.Store, a resolver.Action, f *Flags, onStart func()) toolResult {
+func setupOneInner(ctx context.Context, run *setupRun, a resolver.Action, onStart func()) toolResult {
+	app, rc, store, f := run.app, run.rc, run.store, run.f
 	res := toolResult{Name: a.Tool}
 
 	// An action whose tool does not apply to this host is skipped, which is
@@ -493,7 +781,10 @@ func setupOneInner(ctx context.Context, app *App, rc *runContext, store *state.S
 	//
 	// The decision is made from verify, never from state.json. State is a
 	// cache and can disagree with reality in either direction.
-	current := verifier.VerifyIn(verifier.Target{Host: rc.Host, AESHome: app.Home}, tool)
+	current, preSeen := run.pre[a.Tool]
+	if !preSeen {
+		current = verifier.VerifyIn(verifier.Target{Host: rc.Host, AESHome: app.Home}, tool)
+	}
 	res.Version = current.Version
 	if current.Status == verifier.StatusOK {
 		res.Status = outcomePresent
@@ -514,10 +805,31 @@ func setupOneInner(ctx context.Context, app *App, rc *runContext, store *state.S
 
 	// Stale and drifted both mean the action is needed, but --force governs
 	// whether a *drift* may be corrected silently.
-	drifted := current.Status == verifier.StatusMissing
-	if _, recorded := store.Get(a.Tool); recorded && drifted && !f.Force && !f.JSON {
+	//
+	// Drift is state-records-it AND binary-gone. A binary that is
+	// simply absent on a machine that never recorded it is a first
+	// install, not drift — deriving "repair" from absence alone made
+	// every first apt install a --reinstall.
+	_, recorded := store.Get(a.Tool)
+	drifted := recorded && current.Status == verifier.StatusMissing
+	// The drift gate does not depend on the output mode: --json is a
+	// rendering choice, and a run that repairs drift under --json but
+	// refuses without it has two behaviours for one command. Without
+	// --force the spec's answer is report and exit 6; the resume
+	// command carries --force so following it repairs.
+	if drifted && !f.Force {
 		res.Status = outcomeFailed
+		res.Drifted = true
 		res.Error = "state records it as installed but the binary is gone; re-run with --force"
+		return res
+	}
+
+	// A batch error (an apt source whose keyring could not be fetched
+	// or verified) is this tool's failure, surfaced now that its turn
+	// has come. Installing anyway would ask apt for a package from a
+	// repository that was never added.
+	if berr := run.batchErr[a.Tool]; berr != nil {
+		res.Status, res.Error = outcomeFailed, berr.Error()
 		return res
 	}
 
@@ -1024,7 +1336,7 @@ func summarise(results []toolResult) summaryOutput {
 			sum.Installed++
 		case outcomePresent:
 			sum.Present++
-		case outcomeSkipped:
+		case outcomeSkipped, outcomeSkippedBlocked:
 			sum.Skipped++
 		case outcomeFailed:
 			sum.Failed++

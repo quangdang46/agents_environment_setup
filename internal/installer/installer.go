@@ -147,6 +147,18 @@ func NewRegistry(binDir string) *Registry {
 // Measured: a stdin that is open and silent hangs until killed; a closed stdin
 // returns EOF, which looks like it works and is why this survived review.
 func NewRegistryWithPrivilege(binDir string, nonInteractive bool) *Registry {
+	mode := ModeInteractive
+	if nonInteractive {
+		mode = ModeNonInteractive
+	}
+	return NewRegistryWithMode(binDir, mode)
+}
+
+// NewRegistryWithMode builds the default registry with the package
+// installer in the given privilege mode. The mode is how --yes reaches
+// the installer: parsed at the CLI, it must be threaded here, or the
+// flag suppresses nothing and every apt tool asks anyway.
+func NewRegistryWithMode(binDir string, mode PrivilegeMode) *Registry {
 	r := &Registry{installers: make(map[string]Installer)}
 	r.Register(manifest.StrategyGithubRelease, NewGithubRelease())
 	if inst, err := r.Get(manifest.StrategyGithubRelease); err == nil {
@@ -154,12 +166,25 @@ func NewRegistryWithPrivilege(binDir string, nonInteractive bool) *Registry {
 			g.Dest = binDir
 		}
 	}
-	r.Register(manifest.StrategyPackage, &PackageInstaller{NonInteractive: nonInteractive})
+	r.Register(manifest.StrategyPackage, &PackageInstaller{Mode: mode})
 	r.Register(manifest.StrategyGo, NewGoInstaller())
 	r.Register(manifest.StrategyNPM, NewNPMInstaller())
 	r.Register(manifest.StrategyCargo, NewCargoInstaller())
 	r.Register(manifest.StrategyUV, NewUVInstaller())
 	return r
+}
+
+// PackageInstaller returns the registered package installer, or nil when
+// the registry holds a different implementation for the package
+// strategy. The CLI uses it to configure the privilege batch (mode,
+// terminal, preauthorization) on the installer that will actually run.
+func (r *Registry) PackageInstaller() *PackageInstaller {
+	inst, err := r.Get(manifest.StrategyPackage)
+	if err != nil {
+		return nil
+	}
+	p, _ := inst.(*PackageInstaller)
+	return p
 }
 
 // Register adds or replaces the Installer for a strategy.

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 
 	"github.com/quangdang46/agents_environment_setup/internal/catalog"
 	"github.com/quangdang46/agents_environment_setup/internal/catalogsrc"
@@ -152,6 +153,27 @@ func (rc *runContext) actions() ([]resolver.Action, error) {
 		Defaults:      len(req.Only) == 0,
 		AllowUnproven: rc.Flags != nil && rc.Flags.AllowUnproven,
 	})
+}
+
+// writeJSONFile writes v as indented JSON to path, atomically: a temp
+// file in the same directory, then a rename, so a reader never sees a
+// half-written envelope.
+func writeJSONFile(path string, v any) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".aes-json-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if err := writeJSON(tmp, v); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, path)
 }
 
 // writeJSON emits v as indented JSON followed by a newline.

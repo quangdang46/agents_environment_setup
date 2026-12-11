@@ -200,18 +200,26 @@ func failedToolNames(results []toolResult) []string {
 	return out
 }
 
-// buildResumeCmd returns the exact command that reinstalls only what failed.
-// The --only names come exclusively from the failed results — never widened,
-// never re-derived from the original flags — so the hint cannot install
-// something the run did not resolve.
-func buildResumeCmd(f *Flags, failed []string, needsPriv bool) string {
+// buildResumeCmd returns the exact command that reinstalls only what
+// the run did not finish. The --only names come exclusively from the
+// unfinished results — never widened, never re-derived from the
+// original flags — so the hint cannot install something the run did
+// not resolve.
+//
+// --force is included when the run used it OR when a failure was
+// drift: a drifted tool refuses a plain re-run, so a resume command
+// without --force reproduces the failure it claims to fix, forever.
+// That loop is the bug this parameter exists to close.
+func buildResumeCmd(f *Flags, failed []string, needsPriv bool, drifted bool) string {
 	if len(failed) == 0 && !needsPriv {
 		return ""
 	}
 	var b strings.Builder
-	b.WriteString("aes setup")
+	b.WriteString(resumeExecutable() + " setup")
 	if f.NonInteractive {
 		b.WriteString(" --non-interactive")
+	} else if f.Yes {
+		b.WriteString(" --yes")
 	}
 	for _, name := range failed {
 		b.WriteString(" --only " + name)
@@ -222,10 +230,24 @@ func buildResumeCmd(f *Flags, failed []string, needsPriv bool) string {
 	if f.AllowUnproven {
 		b.WriteString(" --allow-unproven")
 	}
-	if f.Force {
+	if f.Force || drifted {
 		b.WriteString(" --force")
 	}
 	return b.String()
+}
+
+// resumeExecutable is how the resume command names aes. The absolute
+// path of the running binary is the honest spelling: after a bootstrap
+// install, `aes` may not be on PATH in the shell reading the summary
+// yet, and a resume command that cannot be pasted is not a resume
+// command. A binary not named aes (a test binary) falls back to the
+// plain name.
+func resumeExecutable() string {
+	exe, err := os.Executable()
+	if err == nil && filepath.Base(exe) == "aes" {
+		return exe
+	}
+	return "aes"
 }
 
 // failureBuckets groups failures for the report, derived from the error

@@ -610,7 +610,8 @@ func runEnv(ctx context.Context, app *App, f *Flags, extra any, args []string) e
 	fmt.Fprintf(app.Err, "aes: wrote %s\n", aliasesPath)
 
 	if e.LinkShell {
-		return linkShellRC(app, envPath)
+		_, err := linkShellRC(app, envPath)
+		return err
 	}
 	return nil
 }
@@ -670,16 +671,47 @@ const (
 	shellBlockEnd   = "# <<< aes env <<<"
 )
 
-// linkShellRC appends a sourced block to the user's shell rc.
+// linkShellRC appends the sourced block to every startup file the
+// user's shell reads: the interactive rc AND the login rc.
 //
-// The order is the contract: identify the rc, back it up FIRST, check for an
-// existing block, then append. A backup taken after the edit is not a backup.
-func linkShellRC(app *App, envPath string) error {
-	rcPath, err := shellRCPath()
+// Both, because they are read by different shells. An interactive
+// shell reads .bashrc/.zshrc; a login shell — `bash -lc`, an SSH
+// session, a terminal configured as login — reads .profile (or
+// .bash_profile) / .zprofile instead, and on a bare HOME the profile
+// does not source the rc. Linking only the rc left exactly that
+// shell unable to find aes or anything it installed: setup reported
+// success and the next login shell disagreed. Measured on a bare
+// HOME: `env -i HOME=<home> bash -lc 'command -v aes'` found nothing.
+//
+// It returns the files linked, interactive first. Every file is
+// attempted; the first error is returned alongside whatever did link,
+// so a failure names itself without abandoning the rest.
+func linkShellRC(app *App, envPath string) ([]string, error) {
+	paths, err := shellRCPaths()
 	if err != nil {
-		return err
+		return nil, err
 	}
+	var linked []string
+	var firstErr error
+	for _, rcPath := range paths {
+		if err := linkOneRC(app, rcPath, envPath); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		linked = append(linked, rcPath)
+	}
+	return linked, firstErr
+}
 
+// linkOneRC appends the sourced block to one startup file.
+//
+// The order is the contract: back it up FIRST, check for an existing
+// block, then append. A backup taken after the edit is not a backup.
+// A file that does not exist yet is created with just the block: a
+// bare HOME has no .profile, and the login shell needs one to read.
+func linkOneRC(app *App, rcPath, envPath string) error {
 	existing, err := os.ReadFile(rcPath)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("aes: read %s: %w", rcPath, err)
@@ -726,23 +758,99 @@ func linkShellRC(app *App, envPath string) error {
 	return nil
 }
 
-// shellRCPath returns the rc file for the user's login shell.
-func shellRCPath() (string, error) {
+// ErrUnsupportedShell marks the one shell-link failure that is not a
+// setup failure: aes cannot tell which rc file to use and refuses to
+// guess. The environment file still exists for the user to source by
+// hand, so callers warn rather than fail the run.
+var ErrUnsupportedShell = errors.New("unsupported shell")
+
+// shellRCPaths returns the startup files for the user's login shell,
+// interactive rc first, login rc second.
+//
+// For bash the login file is the first of .bash_profile, .bash_login,
+// .profile that exists — bash reads exactly one of them, in that
+// order, so writing to a later one would be writing to a file bash
+// never opens. When none exists, .profile is created: it is the
+// portable choice and the one a bare HOME's login shell will read.
+func shellRCPaths() ([]string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return "", fmt.Errorf("aes: cannot determine home directory: %w", err)
+		return nil, fmt.Errorf("aes: cannot determine home directory: %w", err)
 	}
 	shell := os.Getenv("SHELL")
 	switch {
 	case strings.HasSuffix(shell, "zsh"):
-		return filepath.Join(home, ".zshrc"), nil
+		return []string{filepath.Join(home, ".zshrc"), filepath.Join(home, ".zprofile")}, nil
 	case strings.HasSuffix(shell, "bash"):
-		return filepath.Join(home, ".bashrc"), nil
+		return []string{filepath.Join(home, ".bashrc"), bashLoginRC(home)}, nil
 	default:
 		// Refusing beats guessing: appending to the wrong rc breaks a shell
 		// the user did not ask us to touch.
-		return "", fmt.Errorf("aes: cannot tell which rc to use from SHELL=%q; supported: bash, zsh", shell)
+		return nil, fmt.Errorf("aes: cannot tell which rc to use from SHELL=%q; supported: bash, zsh: %w", shell, ErrUnsupportedShell)
 	}
+}
+
+// bashLoginRC is the login startup file bash will actually read.
+func bashLoginRC(home string) string {
+	for _, name := range []string{".bash_profile", ".bash_login"} {
+		path := filepath.Join(home, name)
+		if _, err := os.Stat(path); err == nil {
+			return path
+		}
+	}
+	return filepath.Join(home, ".profile")
+}
+
+// freshShellSmoke starts a login shell with an empty environment and
+// asks it to find aes: `env -i HOME=<home> <shell> -lc 'command -v
+// aes'`. It is the assertion the whole link step exists to make true,
+// checked the way a user experiences it — a new shell, nothing
+// inherited.
+//
+// The check has two halves, because "aes not found" has two causes
+// with different owners. If the AES bin directory is not on the fresh
+// shell's PATH, the link is broken and the setup is not finished. If
+// the directory IS on PATH but no aes binary sits in it, aes was
+// never installed there (a developer running a build from elsewhere)
+// and the PATH contract — the part setup owns — holds.
+func freshShellSmoke(ctx context.Context, app *App) (bool, string) {
+	shell := os.Getenv("SHELL")
+	base := filepath.Base(shell)
+	if base != "bash" && base != "zsh" {
+		return true, "unsupported shell; skipped"
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return false, fmt.Sprintf("cannot determine home directory: %v", err)
+	}
+	cmd := fmt.Sprintf("env -i HOME=%s %s -lc %s",
+		exec.ShellQuote(home), exec.ShellQuote(shell),
+		exec.ShellQuote("command -v aes; printf '\\nPATH=%s\\n' \"$PATH\""))
+	res, err := exec.Run(ctx, cmd, exec.Options{Timeout: 15 * time.Second})
+	out := res.Stdout
+	aesBin := filepath.Join(app.Home, "bin")
+	pathHasBin := strings.Contains(out, "PATH=") &&
+		strings.Contains(strings.SplitN(out, "PATH=", 2)[1], aesBin)
+	found := strings.Contains(out, filepath.Join(aesBin, "aes")) ||
+		(err == nil && strings.TrimSpace(strings.SplitN(out, "\n", 2)[0]) != "")
+	if !pathHasBin {
+		return false, fmt.Sprintf("a fresh %s login shell does not have %s on PATH (output: %q)", base, aesBin, strings.TrimSpace(out))
+	}
+	if _, statErr := os.Stat(filepath.Join(aesBin, "aes")); statErr == nil && !found {
+		return false, fmt.Sprintf("a fresh %s login shell cannot find aes although %s is on PATH (output: %q)", base, aesBin, strings.TrimSpace(out))
+	}
+	return true, ""
+}
+
+// shellRCPath returns the interactive rc file for the user's login
+// shell. Callers that only report or inspect use this; linking uses
+// shellRCPaths, because a login shell reads a different file.
+func shellRCPath() (string, error) {
+	paths, err := shellRCPaths()
+	if err != nil {
+		return "", err
+	}
+	return paths[0], nil
 }
 
 func bytesContain(haystack []byte, needle string) bool {
