@@ -628,10 +628,14 @@ main() {
     export HOME="$HOME_DIR"
 
     # A relative prefix installs fine but produces a useless PATH hint;
-    # normalise once, here, so every later message is absolute.
+    # normalise once, here, so every later message is absolute. Physical
+    # (pwd -P), not logical: the hint must name the directory the binary
+    # actually lands in, and a logical $PWD can carry symlink components
+    # (/var -> /private/var on macOS) or redundant slashes that make the
+    # printed path a different string from the real one.
     case "$PREFIX" in
         /*) ;;
-        *) PREFIX="$(pwd)/$PREFIX" ;;
+        *) PREFIX="$(pwd -P)/$PREFIX" ;;
     esac
     while [ "$PREFIX" != "/" ] && [ "${PREFIX%/}" != "$PREFIX" ]; do
         PREFIX=${PREFIX%/}

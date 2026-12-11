@@ -395,7 +395,18 @@ run_rc sh "$INSTALL_SH" --base-url "file://$SERVE" --version test --prefix "$PRE
 if [ "$RC" = "0" ] && [ -x "$PREFIX/bin/aes" ]; then ok "bootstrap proceeds once the lock is gone"; else bad "bootstrap proceeds once the lock is gone" "exit $RC: $OUT"; fi
 
 RC=0; OUT=$(cd "$WORK" && sh "$INSTALL_SH" --base-url "file://$SERVE" --version test --prefix relp 2>&1) || RC=$?
-case "$OUT" in *"export PATH=\"$WORK/relp/bin:"*) ok "relative prefix prints an absolute PATH hint" ;; *) bad "relative prefix prints an absolute PATH hint" "exit $RC: $OUT" ;; esac
+# The hint must name the physical directory the binary landed in. $WORK is
+# mktemp's spelling of it, which on macOS carries a trailing-slash TMPDIR
+# (//) and symlink components (/var -> /private/var, /tmp -> /private/tmp);
+# expecting that spelling verbatim asserts the test's string, not the
+# install. Canonicalise the expectation the same way install.sh does, and
+# tie the hint to the binary that is really there.
+WORK_PHYS=$(cd "$WORK" && pwd -P)
+if [ "$RC" = "0" ] && [ -x "$WORK_PHYS/relp/bin/aes" ]; then
+    case "$OUT" in *"export PATH=\"$WORK_PHYS/relp/bin:"*) ok "relative prefix prints an absolute PATH hint" ;; *) bad "relative prefix prints an absolute PATH hint" "exit $RC: $OUT" ;; esac
+else
+    bad "relative prefix prints an absolute PATH hint" "exit $RC, binary at $WORK_PHYS/relp/bin/aes missing or not executable: $OUT"
+fi
 
 PREFIX="$WORK/destdir"
 mkdir -p "$PREFIX/bin/aes"
