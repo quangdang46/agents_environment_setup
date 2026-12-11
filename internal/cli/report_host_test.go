@@ -98,7 +98,14 @@ func TestReportWithoutAHostSkipsTheFloor(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "node"), []byte("#!/bin/sh\necho v16.20.2\n"), 0o755); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
-	t.Setenv("PATH", dir)
+	// The system dirs stay on PATH so the probe's `sh` resolves. With
+	// PATH=dir alone the probe could not run at all, and this test passed
+	// only because a failed probe with an empty floor used to report OK —
+	// the exact R7 shape (a declared probe proving nothing, recorded as
+	// success) that the verifier no longer allows. The claim under test
+	// is "floor skipped, version read, reported ok", so the probe must
+	// actually print its version.
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+"/usr/bin:/bin")
 
 	h := newLifeHarness(t)
 	h.app.Home = t.TempDir()

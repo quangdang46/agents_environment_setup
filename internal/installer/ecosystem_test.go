@@ -158,6 +158,20 @@ func TestEcosystemRequiresToolchain(t *testing.T) {
 			if !strings.Contains(err.Error(), tc.tool) {
 				t.Errorf("error %q does not name the missing toolchain %q", err, tc.tool)
 			}
+			// The remedy is re-running setup for the toolchain, not
+			// declaring a dependency the catalog already declares: the
+			// measured failure was the toolchain tool failing earlier in
+			// the run, and the old wording sent the user to edit a
+			// correct manifest (log 30).
+			if strings.Contains(err.Error(), "declare") {
+				t.Errorf("error %q still tells the user to declare a dependency", err)
+			}
+			if want := "aes setup " + tc.tool; !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q does not offer the remedy %q", err, want)
+			}
+			if !strings.Contains(err.Error(), "did not produce a usable binary") {
+				t.Errorf("error %q does not say the toolchain produced no usable binary", err)
+			}
 			if len(rec.calls) != 0 {
 				t.Errorf("ran %v without the toolchain present", rec.calls)
 			}
@@ -304,12 +318,223 @@ func TestEcosystemSurfacesRunnerFailure(t *testing.T) {
 	e.Host = presentHost()
 	boom := errors.New("network unreachable")
 	e.Run = (&echoRunner{err: boom}).run
+	// "network" is transient, so Install retries; the zero schedule keeps
+	// the assertion about the surfaced error, not the wall clock.
+	e.retry = &retrier{delays: []time.Duration{0, 0, 0}, sleep: func(context.Context, time.Duration) error { return nil }}
 
 	// The ecosystem's own error must reach the user: a failed install that
 	// swallows "network unreachable" is useless.
 	err := e.Install(context.Background(), ecoAction(t, "github.com/x/y@v1.0.0"))
 	if !errors.Is(err, boom) {
 		t.Errorf("error = %v, want the runner's error to be surfaced", err)
+	}
+}
+
+// M10: a transient network failure is retried in place; a deterministic
+// one is not. Before this, one registry hiccup failed the tool and the
+// only remedy was re-running the whole setup.
+func TestEcosystemRetriesTransientNetworkFailure(t *testing.T) {
+	t.Parallel()
+
+	zeroRetry := func(e *Ecosystem) {
+		e.retry = &retrier{delays: []time.Duration{0, 0, 0}, sleep: func(context.Context, time.Duration) error { return nil }}
+	}
+
+	t.Run("network fails twice then succeeds", func(t *testing.T) {
+		t.Parallel()
+		e := NewNPMInstaller()
+		e.Host = presentHost()
+		e.HasToolchain = func(string) bool { return true }
+		zeroRetry(e)
+		calls := 0
+		e.Run = func(context.Context, string) (exec.Result, error) {
+			calls++
+			if calls < 3 {
+				return exec.Result{Stderr: "npm ERR! network socket hang up", ExitCode: 1},
+					errors.New("command failed with exit code 1")
+			}
+			return exec.Result{ExitCode: 0}, nil
+		}
+		if err := e.Install(context.Background(), ecoAction(t, "npm:cli@1.0.0")); err != nil {
+			t.Fatalf("Install = %v, want success after retries", err)
+		}
+		if calls != 3 {
+			t.Errorf("ran %d times, want 3 (two transient failures, then success)", calls)
+		}
+	})
+
+	t.Run("404 package is not retried", func(t *testing.T) {
+		t.Parallel()
+		e := NewNPMInstaller()
+		e.Host = presentHost()
+		e.HasToolchain = func(string) bool { return true }
+		zeroRetry(e)
+		calls := 0
+		e.Run = func(context.Context, string) (exec.Result, error) {
+			calls++
+			return exec.Result{Stderr: "npm ERR! 404 Not Found - GET https://registry.npmjs.org/nope", ExitCode: 1},
+				errors.New("command failed with exit code 1")
+		}
+		if err := e.Install(context.Background(), ecoAction(t, "npm:nope@1.0.0")); err == nil {
+			t.Fatal("Install = nil, want the 404 to surface")
+		}
+		if calls != 1 {
+			t.Errorf("ran %d times, want exactly 1: a 404 is the same 404 on retry", calls)
+		}
+	})
+
+	t.Run("compile error is not retried", func(t *testing.T) {
+		t.Parallel()
+		e := NewCargoInstaller()
+		e.Host = presentHost()
+		e.HasToolchain = func(string) bool { return true }
+		zeroRetry(e)
+		calls := 0
+		e.Run = func(context.Context, string) (exec.Result, error) {
+			calls++
+			return exec.Result{Stderr: "error[E0308]: mismatched types", ExitCode: 101},
+				errors.New("command failed with exit code 101")
+		}
+		if err := e.Install(context.Background(), ecoAction(t, "cargo:crate@1.0.0")); err == nil {
+			t.Fatal("Install = nil, want the compile error to surface")
+		}
+		if calls != 1 {
+			t.Errorf("ran %d times, want exactly 1 for a deterministic failure", calls)
+		}
+	})
+
+	t.Run("timeout is not retried in place", func(t *testing.T) {
+		t.Parallel()
+		e := NewGoInstaller()
+		e.Host = presentHost()
+		e.HasToolchain = func(string) bool { return true }
+		zeroRetry(e)
+		calls := 0
+		e.Run = func(context.Context, string) (exec.Result, error) {
+			calls++
+			return exec.Result{}, exec.ErrTimeout
+		}
+		if err := e.Install(context.Background(), ecoAction(t, "github.com/x/y@v1.0.0")); !errors.Is(err, exec.ErrTimeout) {
+			t.Fatalf("Install = %v, want ErrTimeout surfaced", err)
+		}
+		if calls != 1 {
+			t.Errorf("ran %d times, want exactly 1: the deferred pass owns timeout retries", calls)
+		}
+	})
+
+	t.Run("transient failure exhausts the schedule and surfaces", func(t *testing.T) {
+		t.Parallel()
+		e := NewUVInstaller()
+		e.Host = presentHost()
+		e.HasToolchain = func(string) bool { return true }
+		zeroRetry(e)
+		calls := 0
+		e.Run = func(context.Context, string) (exec.Result, error) {
+			calls++
+			return exec.Result{Stderr: "error sending request: connection reset", ExitCode: 1},
+				errors.New("command failed with exit code 1")
+		}
+		err := e.Install(context.Background(), ecoAction(t, "uv:tool@1.0.0"))
+		if err == nil {
+			t.Fatal("Install = nil, want the transient failure to surface after the schedule")
+		}
+		if calls != 3 {
+			t.Errorf("ran %d times, want 3 (the schedule's attempts)", calls)
+		}
+		if !strings.Contains(err.Error(), "connection reset") {
+			t.Errorf("error %q lost the captured tail", err)
+		}
+	})
+}
+
+// M8: an empty destination answer must not be cached. Setup asks for
+// destinations before the toolchain exists — npm is installed by the same
+// run that later needs npm's bin dir on PATH. The sync.Once cache made
+// the first empty answer permanent, so the run could install npm, then
+// verify npm tools as missing for want of a directory it had asked about
+// too early and never asked again.
+func TestDestinationDoesNotCacheEmptyOrFailedProbe(t *testing.T) {
+	t.Parallel()
+
+	t.Run("error then success", func(t *testing.T) {
+		t.Parallel()
+		calls := 0
+		e := NewEcosystem("npm", "npm", func(string) string { return "" },
+			func(context.Context) (string, error) {
+				calls++
+				if calls == 1 {
+					return "", errors.New("npm: command not found")
+				}
+				return "/opt/npm/bin", nil
+			})
+		if got := e.Destination(context.Background()); got != "" {
+			t.Errorf("first Destination = %q, want \"\" while npm is absent", got)
+		}
+		if got := e.Destination(context.Background()); got != "/opt/npm/bin" {
+			t.Errorf("second Destination = %q, want /opt/npm/bin — the empty first answer was cached", got)
+		}
+		if got := e.Destination(context.Background()); got != "/opt/npm/bin" {
+			t.Errorf("third Destination = %q, want the cached /opt/npm/bin", got)
+		}
+		if calls != 2 {
+			t.Errorf("binDir probed %d times, want 2 (fail, succeed, then cached)", calls)
+		}
+	})
+
+	t.Run("empty then success", func(t *testing.T) {
+		t.Parallel()
+		calls := 0
+		e := NewEcosystem("npm", "npm", func(string) string { return "" },
+			func(context.Context) (string, error) {
+				calls++
+				if calls == 1 {
+					return "", nil // NPMBinDir's shape when the probe fails
+				}
+				return "/opt/npm/bin", nil
+			})
+		if got := e.Destination(context.Background()); got != "" {
+			t.Errorf("first Destination = %q, want \"\"", got)
+		}
+		if got := e.Destination(context.Background()); got != "/opt/npm/bin" {
+			t.Errorf("second Destination = %q, want /opt/npm/bin — an empty nil-error answer was cached", got)
+		}
+		if calls != 2 {
+			t.Errorf("binDir probed %d times, want 2", calls)
+		}
+	})
+
+	t.Run("concurrent callers share one resolved answer", func(t *testing.T) {
+		t.Parallel()
+		e := NewEcosystem("go", "go", func(string) string { return "" },
+			func(context.Context) (string, error) { return "/opt/go/bin", nil })
+		done := make(chan string, 8)
+		for range 8 {
+			go func() { done <- e.Destination(context.Background()) }()
+		}
+		for range 8 {
+			if got := <-done; got != "/opt/go/bin" {
+				t.Errorf("concurrent Destination = %q, want /opt/go/bin", got)
+			}
+		}
+	})
+}
+
+// destinationFor reports ok=false for an unresolvable destination, not
+// ("", true): callers add the directory to PATH, and an empty PATH entry
+// means the current directory to a shell.
+func TestDestinationForEmptyIsNotOK(t *testing.T) {
+	t.Parallel()
+
+	empty := NewEcosystem("npm", "npm", func(string) string { return "" },
+		func(context.Context) (string, error) { return "", nil })
+	if dir, ok := destinationFor(context.Background(), empty); ok || dir != "" {
+		t.Errorf("destinationFor(empty) = (%q, %v), want (\"\", false)", dir, ok)
+	}
+
+	full := NewEcosystem("go", "go", func(string) string { return "" },
+		func(context.Context) (string, error) { return "/opt/go/bin", nil })
+	if dir, ok := destinationFor(context.Background(), full); !ok || dir != "/opt/go/bin" {
+		t.Errorf("destinationFor(full) = (%q, %v), want (/opt/go/bin, true)", dir, ok)
 	}
 }
 

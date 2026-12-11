@@ -229,6 +229,22 @@ func (r retrier) classify(err error, status int) (retryable bool, after time.Dur
 		return true, def
 	}
 
+	// HTTP/2 stream resets from a CDN. Go surfaces these as
+	// http2.StreamError / http2.GoAwayError wrapped in *url.Error; they
+	// match none of the typed checks above (not a net.Error timeout, not
+	// a syscall errno), so a GitHub CDN resetting a stream mid-body read
+	// as fatal and the download was never retried (M10). The string
+	// match runs last, after the fatal context/checksum checks and the
+	// typed checks, so it can only rescue errors nothing else claimed.
+	// INTERNAL_ERROR and GOAWAY are the peer saying "this stream/connection
+	// is over", which a fresh connection answers.
+	msg := strings.ToLower(err.Error())
+	for _, needle := range []string{"http2", "stream error", "internal_error", "goaway"} {
+		if strings.Contains(msg, needle) {
+			return true, def
+		}
+	}
+
 	// Unclassified, therefore fatal. An unknown error repeated three times is
 	// three copies of the same wrong answer to show the user.
 	return false, 0
@@ -294,15 +310,75 @@ func aptTransientOutput(out string) bool {
 	return false
 }
 
+// ecosystemTransientNeedles are output fragments that mark an ecosystem
+// install failure (npm/go/cargo/uv) as a network hiccup rather than a
+// property of the package. They are the spellings those tools actually
+// emit: npm's ERR! network / ETIMEDOUT / ECONNRESET family, Go's
+// "spurious network error" and dial errors, cargo's "failed to download"
+// and "error sending request", uv's fetch failures, plus the bare HTTP
+// statuses a registry answers when it is the thing having a bad minute.
+//
+// Deterministic failures match none of these on purpose: a 404 package,
+// a compile error, a version conflict all read the same on retry, and
+// repeating them only delays the answer.
+var ecosystemTransientNeedles = []string{
+	"network",
+	"etimedout",
+	"econnreset",
+	"econnrefused",
+	"enotfound",
+	"eai_again",
+	"socket hang up",
+	"fetch failed",
+	"i/o timeout",
+	"connection reset",
+	"connection refused",
+	"temporary failure",
+	"failed to fetch",
+	"failed to download",
+	"spurious network error",
+	"error sending request",
+	"unexpected eof",
+	"tls handshake",
+	"502",
+	"503",
+	"429",
+	"no such host",
+}
+
+// ecosystemTransientOutput reports whether ecosystem install output
+// describes a transient network failure.
+func ecosystemTransientOutput(out string) bool {
+	lower := strings.ToLower(out)
+	for _, n := range ecosystemTransientNeedles {
+		if strings.Contains(lower, n) {
+			return true
+		}
+	}
+	return false
+}
+
 // IsTransient reports whether an install error looks transient — a lock
 // held by another process, a network failure — and therefore worth one
 // more attempt later in the run. The CLI's deferred pass uses it to
 // decide what to retry after the first sweep.
+//
+// The ecosystem needles and the timeout spellings belong here even
+// though Ecosystem.Install does not retry a timeout in place: the
+// deferred pass is a later, fresh attempt after other tools have run,
+// which is exactly the retry a timed-out install can use. Keeping the
+// needles in one place means the in-place retry and the deferred pass
+// cannot drift into disagreeing about what "transient" means.
 func IsTransient(err error) bool {
 	if err == nil {
 		return false
 	}
-	return aptTransientOutput(err.Error())
+	s := err.Error()
+	if aptTransientOutput(s) || ecosystemTransientOutput(s) {
+		return true
+	}
+	lower := strings.ToLower(s)
+	return strings.Contains(lower, "timed out") || strings.Contains(lower, "command timed out")
 }
 
 // sudoRefusalNeedles are fragments of sudo's own refusal messages. They

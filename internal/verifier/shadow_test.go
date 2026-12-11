@@ -256,6 +256,27 @@ func TestShadowRescueWithoutAFloor(t *testing.T) {
 	}
 }
 
+// The rescuing candidate is judged by the same extraction rule as the
+// primary probe: a version on stderr answers. A walk that read stdout only
+// would step over a working java-shaped binary behind an impostor and keep
+// the impostor's verdict.
+func TestShadowRescueReadsVersionFromStderr(t *testing.T) {
+	impostorDir := t.TempDir()
+	realDir := t.TempDir()
+	impostor := writeShadowBinary(t, impostorDir, scriptImpostor)
+	real := writeShadowBinary(t, realDir, "#!/bin/sh\necho aes-shadow-probe 2.3.4 >&2\n")
+	tgt := shadowMachine(t, impostorDir, realDir)
+
+	got := VerifyIn(tgt, shadowTool("1.0"))
+	if got.Status != StatusOK {
+		t.Errorf("Status = %q, want ok — the working binary answers on stderr", got.Status)
+	}
+	if got.Version != "2.3.4" || got.Path != real || got.ShadowedBy != impostor {
+		t.Errorf("Version = %q Path = %q ShadowedBy = %q, want 2.3.4 at %q shadowed by %q",
+			got.Version, got.Path, got.ShadowedBy, real, impostor)
+	}
+}
+
 // The walk trigger, pinned directly: a timeout (ProbeFailed false) and an
 // AES-bin path must both refuse the walk, whatever the other fields say.
 func TestShadowWalkWarrantedClassification(t *testing.T) {
