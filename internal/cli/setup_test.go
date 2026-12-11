@@ -1032,3 +1032,67 @@ func TestSetupDryRunCreatesNoLinks(t *testing.T) {
 		t.Errorf("--dry-run created a link (err = %v)", err)
 	}
 }
+
+// R8 (#55): a blocked tool's message names the root cause, not just
+// the dependency. On the clean-machine run npm failed and six npm
+// tools each said "declare npm as a dependency" — npm WAS declared;
+// the sentence blamed the manifest for an apt failure. The blocked
+// message now carries the failed dependency's own first error line,
+// traced through a dependency that was itself blocked.
+func TestSetupBlockedMessageNamesTheRootCause(t *testing.T) {
+	// provides names binaries no host carries: a tool literally
+	// named npm would verify as present against the host's real npm
+	// and never reach its installer.
+	h := newSetupHarness(t,
+		toolSpec{name: "npm", category: "utility", provides: "aes-test-npm-bin"},
+		toolSpec{name: "claude", category: "utility", provides: "aes-test-claude-bin", deps: []string{"npm"}},
+		toolSpec{name: "wrapper", category: "utility", provides: "aes-test-wrapper-bin", deps: []string{"claude"}},
+	)
+	h.app.Registry.Register(manifest.StrategyGo, installerFunc{
+		dest: h.binDir,
+		fn: func(ctx context.Context, a installer.Action) error {
+			if a.Tool == "npm" {
+				return errors.New("apt-get install npm exploded: mirror unreachable xyz\nsecond line detail")
+			}
+			return h.install(ctx, a)
+		},
+	})
+	code, sum := h.run(t, "--only", "wrapper")
+	if code != ExitVerifyFailed {
+		t.Fatalf("exit = %d, want 6\n%s", code, h.stderr.String())
+	}
+	if sum == nil {
+		t.Fatal("no summary")
+	}
+	byName := map[string]toolResult{}
+	for _, r := range sum.Results {
+		byName[r.Name] = r
+	}
+	claude := byName["claude"]
+	if claude.Status != outcomeSkippedBlocked {
+		t.Fatalf("claude status = %s, want skipped-blocked", claude.Status)
+	}
+	if !strings.Contains(claude.Error, "npm") || !strings.Contains(claude.Error, "mirror unreachable xyz") {
+		t.Errorf("claude error = %q, want it to name npm and npm's root cause", claude.Error)
+	}
+	if strings.Contains(claude.Error, "declare") {
+		t.Errorf("claude error = %q, must not blame the manifest (npm was declared)", claude.Error)
+	}
+	if strings.Contains(claude.Error, "second line") {
+		t.Errorf("claude error = %q, want only the first line of the root cause", claude.Error)
+	}
+	// The transitive case traces past the blocked dependency to the
+	// tool that actually failed.
+	wrapper := byName["wrapper"]
+	if wrapper.Status != outcomeSkippedBlocked {
+		t.Fatalf("wrapper status = %s, want skipped-blocked", wrapper.Status)
+	}
+	if !strings.Contains(wrapper.Error, "npm") || !strings.Contains(wrapper.Error, "mirror unreachable xyz") {
+		t.Errorf("wrapper error = %q, want the root cause traced through claude to npm", wrapper.Error)
+	}
+	for _, c := range h.invocations() {
+		if c == "claude" || c == "wrapper" {
+			t.Errorf("blocked tool %s was installed", c)
+		}
+	}
+}

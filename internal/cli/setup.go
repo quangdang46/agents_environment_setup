@@ -324,11 +324,11 @@ func runSetup(ctx context.Context, app *App, f *Flags, extra any, args []string)
 			break
 		}
 		pr.Step(i+1, len(actions), "Installing %s", a.Tool)
-		if blockedBy := blockedDependency(rc, a.Tool, results); blockedBy != "" {
+		if dep, message := blockedDependencyDetail(rc, a.Tool, results); dep != "" {
 			res := toolResult{
 				Name:   a.Tool,
 				Status: outcomeSkippedBlocked,
-				Error:  fmt.Sprintf("not run: %s, which it depends on, failed", blockedBy),
+				Error:  message,
 			}
 			reportToolOutcome(pr, res)
 			results = append(results, res)
@@ -530,22 +530,81 @@ func (r *setupRun) saveProgress(res toolResult) error {
 // blockedDependency returns the first dependency of tool that failed
 // (or was itself blocked) in results so far, or "".
 func blockedDependency(rc *runContext, tool string, results []toolResult) string {
+	dep, _ := blockedDependencyDetail(rc, tool, results)
+	return dep
+}
+
+// blockedDependencyDetail is blockedDependency plus the sentence the
+// summary shows for the blocked tool. Naming only the dependency was
+// the R8 defect: six npm tools each reported a dependency problem
+// while the one fact a reader needed — why npm itself failed — sat
+// in a different row of the same table. The message therefore
+// carries the root failure's first line, traced through any
+// dependency that was itself blocked, so the cause is stated once,
+// where it happened, and repeated where it lands.
+func blockedDependencyDetail(rc *runContext, tool string, results []toolResult) (string, string) {
 	t, ok := rc.Catalog.ByName(tool)
 	if !ok {
-		return ""
+		return "", ""
 	}
-	failed := map[string]bool{}
+	byName := make(map[string]toolResult, len(results))
 	for _, r := range results {
-		if r.Status == outcomeFailed || r.Status == outcomeSkippedBlocked {
-			failed[r.Name] = true
-		}
+		byName[r.Name] = r
 	}
 	for _, dep := range t.Dependencies {
-		if failed[dep] {
-			return dep
+		res, seen := byName[dep]
+		if !seen || (res.Status != outcomeFailed && res.Status != outcomeSkippedBlocked) {
+			continue
+		}
+		rootName, reason := rootFailure(rc, dep, byName, map[string]bool{})
+		if rootName == dep {
+			return dep, fmt.Sprintf("not run: %s, which it depends on, failed: %s", dep, reason)
+		}
+		return dep, fmt.Sprintf("not run: %s, which it depends on, was blocked because %s failed: %s", dep, rootName, reason)
+	}
+	return "", ""
+}
+
+// rootFailure traces a failed-or-blocked tool back to the tool that
+// actually failed and returns its name with a one-line reason. A
+// blocked tool's own error already repeats the root cause, but
+// tracing the graph keeps the reason the original failure's words
+// rather than a copy of a copy, and it stays correct if the blocked
+// message's wording changes.
+func rootFailure(rc *runContext, name string, byName map[string]toolResult, visited map[string]bool) (string, string) {
+	res, ok := byName[name]
+	if !ok || visited[name] {
+		return name, "failed"
+	}
+	visited[name] = true
+	if res.Status == outcomeFailed {
+		return name, failureReason(res)
+	}
+	if t, ok := rc.Catalog.ByName(name); ok {
+		for _, dep := range t.Dependencies {
+			depRes, seen := byName[dep]
+			if seen && (depRes.Status == outcomeFailed || depRes.Status == outcomeSkippedBlocked) {
+				return rootFailure(rc, dep, byName, visited)
+			}
 		}
 	}
-	return ""
+	// Blocked, but no failed dependency is on record (the dependency
+	// list changed under the run): the tool's own message is the
+	// best evidence left.
+	return name, failureReason(res)
+}
+
+// failureReason is the first line of a failure's error, shortened to
+// the length a summary row can carry. A failure with no recorded
+// error still owes the reader a reason-shaped sentence.
+func failureReason(res toolResult) string {
+	if reason := firstLine(res.Error); reason != "" {
+		return reason
+	}
+	if res.NeedsPrivilege {
+		return "needs a privileged step"
+	}
+	return "failed without a recorded reason"
 }
 
 // deferredPass retries transient failures once and runs tools whose
