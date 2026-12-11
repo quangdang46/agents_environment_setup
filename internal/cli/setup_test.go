@@ -140,6 +140,9 @@ func newSetupHarness(t *testing.T, specs ...toolSpec) *setupHarness {
 				"    links:\n      " + s.provides + ": " + s.linkTarget + "\n" +
 				"  linux:\n    strategy: go\n    go_package: example.com/" + s.name + "@v1.0.0\n" +
 				"    links:\n      " + s.provides + ": " + s.linkTarget + "\n"
+		} else if s.strategyName == manifest.StrategyNPM {
+			content += "install:\n  darwin:\n    strategy: npm\n    npm_package: " + s.name + "@1.0.0\n" +
+				"  linux:\n    strategy: npm\n    npm_package: " + s.name + "@1.0.0\n"
 		} else {
 			content += "install:\n  darwin:\n    strategy: go\n    go_package: example.com/" + s.name + "@v1.0.0\n" +
 				"  linux:\n    strategy: go\n    go_package: example.com/" + s.name + "@v1.0.0\n"
@@ -1209,5 +1212,80 @@ func TestSetupJSONWriteFailureReportsOnStderr(t *testing.T) {
 	}
 	if !strings.Contains(h.stderr.String(), "installed 1") {
 		t.Errorf("stderr does not carry the human summary:\n%s", h.stderr.String())
+	}
+}
+
+// dynamicDestInstaller is installerFunc with a destination that can
+// change between calls: the npm destination before npm exists is
+// the empty string, and after node installs it is a real directory.
+type dynamicDestInstaller struct {
+	fn   func(ctx context.Context, a installer.Action) error
+	dest func() string
+}
+
+func (d dynamicDestInstaller) Install(ctx context.Context, a installer.Action) error {
+	return d.fn(ctx, a)
+}
+func (d dynamicDestInstaller) Destination(context.Context) string { return d.dest() }
+
+// M8: the npm destination is unresolvable at the start of the run
+// (no npm on the machine yet) and becomes resolvable when the node
+// tool installs mid-run. Setup must re-ask and put the npm bin
+// directory on PATH, or the npm tool's post-install verify reports
+// missing for a binary that is exactly where npm put it — the
+// custom-prefix machine's failure.
+func TestSetupRefreshesPathWhenADestinationAppearsMidRun(t *testing.T) {
+	h := newSetupHarness(t,
+		toolSpec{name: "node", category: "utility", provides: "aes-test-node-bin"},
+		toolSpec{name: "claude", category: "utility", provides: "aes-test-claude-bin", strategyName: manifest.StrategyNPM, deps: []string{"node"}},
+	)
+	npmDir := filepath.Join(t.TempDir(), "npm-global", "bin")
+	if err := os.MkdirAll(npmDir, 0o755); err != nil {
+		t.Fatalf("mkdir npm dir: %v", err)
+	}
+	nodeInstalled := false
+	destCalls := 0
+	h.installHook = func(tool string) {
+		if tool == "node" {
+			nodeInstalled = true
+		}
+	}
+	h.app.Registry.Register(manifest.StrategyNPM, dynamicDestInstaller{
+		dest: func() string {
+			destCalls++
+			if !nodeInstalled {
+				return ""
+			}
+			return npmDir
+		},
+		fn: func(ctx context.Context, a installer.Action) error {
+			h.mu.Lock()
+			h.calls = append(h.calls, a.Tool)
+			h.mu.Unlock()
+			return os.WriteFile(filepath.Join(npmDir, a.Name), []byte("#!/bin/sh\necho "+a.Tool+" 9.9.9\n"), 0o755)
+		},
+	})
+	// npmDir is deliberately NOT on PATH: only the mid-run refresh
+	// can put it there. h.run prepends binDir (the go destination),
+	// which is where node lands.
+	code, sum := h.run(t, "--only", "claude")
+	if code != ExitOK {
+		t.Fatalf("exit = %d, want 0\nstdout:\n%s\nstderr:\n%s", code, h.stdout.String(), h.stderr.String())
+	}
+	if sum == nil {
+		t.Fatal("no summary")
+	}
+	byName := map[string]toolResult{}
+	for _, r := range sum.Results {
+		byName[r.Name] = r
+	}
+	if byName["node"].Status != outcomeInstalled {
+		t.Errorf("node status = %s, want installed", byName["node"].Status)
+	}
+	if byName["claude"].Status != outcomeInstalled {
+		t.Errorf("claude status = %s (%s), want installed: its binary is in the npm dir the refresh must add to PATH", byName["claude"].Status, byName["claude"].Error)
+	}
+	if destCalls < 2 {
+		t.Errorf("npm destination asked %d time(s), want it re-asked after node installed", destCalls)
 	}
 }

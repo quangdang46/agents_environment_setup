@@ -244,12 +244,31 @@ func runSetup(ctx context.Context, app *App, f *Flags, extra any, args []string)
 	// silently amending the user's PATH from a program whose whole job is
 	// modifying a machine would be the wrong kind of helpful. This is narrower
 	// — the run knows where it just put things, so it looks there.
-	restores := binOnPathFor(app, actions)
-	defer func() {
-		for i := len(restores) - 1; i >= 0; i-- {
-			restores[i]()
+	//
+	// The sweep is not one-shot. A strategy's destination can be
+	// unresolvable at the start of the run and resolvable an hour
+	// later: on a machine with no npm yet, `npm prefix -g` has no
+	// answer until the node tool installs mid-run, and a PATH built
+	// only from the first sweep then cannot see the npm bin
+	// directory the npm tools install into — their post-install
+	// verifies report missing on a custom npm prefix (M8). So the
+	// run re-asks after every install (refreshPaths) and adds any
+	// directory that has since appeared.
+	run := &setupRun{app: app, rc: rc, f: f, pathDirs: map[string]bool{}}
+	for _, a := range actions {
+		seen := false
+		for _, s := range run.strategies {
+			if s == a.Strategy {
+				seen = true
+				break
+			}
 		}
-	}()
+		if !seen {
+			run.strategies = append(run.strategies, a.Strategy)
+		}
+	}
+	run.refreshPaths(ctx)
+	defer run.restorePaths()
 
 	// A selection that resolves to nothing is a failure, not a quiet success.
 	//
@@ -297,7 +316,8 @@ func runSetup(ctx context.Context, app *App, f *Flags, extra any, args []string)
 	// Pre-verify everything once. The results decide the privilege
 	// batch (a tool that already verifies needs no sudo) and are
 	// reused by the install loop, so no tool is probed twice.
-	run := &setupRun{app: app, rc: rc, store: store, f: f, pr: pr}
+	run.store = store
+	run.pr = pr
 	run.pre = preVerify(ctx, app, rc, actions)
 
 	// The privilege batch: every privileged command of the run,
@@ -351,6 +371,13 @@ func runSetup(ctx context.Context, app *App, f *Flags, extra any, args []string)
 		// installed.
 		res := setupOneTimed(ctx, run, a)
 		results = append(results, res)
+		if res.Status == outcomeInstalled {
+			// The install may have made a strategy's destination
+			// resolvable for the first time (node brings npm's
+			// prefix with it). Re-ask before the next tool's
+			// verify goes looking there.
+			run.refreshPaths(ctx)
+		}
 		if err := run.saveProgress(res); err != nil {
 			// The state file could not be written — a full disk or
 			// another IO failure. Installing further tools would
@@ -560,6 +587,36 @@ type setupRun struct {
 	// form the summary reports it. The first one is kept: later
 	// failures are the same disk saying the same thing.
 	stateErr string
+	// strategies is every install strategy this run uses, in first
+	// -seen order: the set refreshPaths re-asks for destinations.
+	strategies []string
+	// pathDirs records the directories already put on PATH, so a
+	// refresh adds only what is new; pathRestores undoes them, in
+	// reverse, when the run ends.
+	pathDirs     map[string]bool
+	pathRestores []func()
+}
+
+// refreshPaths re-asks the registry where this run's strategies
+// install and puts any newly resolvable directory on PATH. It runs
+// once before the install loop and again after every install: a
+// destination that did not exist at the start (npm's prefix before
+// node is installed) exists by the time the tools that need it run.
+func (r *setupRun) refreshPaths(ctx context.Context) {
+	for _, dir := range destinationDirs(ctx, r.app, r.strategies) {
+		if dir == "" || r.pathDirs[dir] {
+			continue
+		}
+		r.pathDirs[dir] = true
+		r.pathRestores = append(r.pathRestores, withBinOnPath(dir))
+	}
+}
+
+// restorePaths undoes refreshPaths' PATH changes, newest first.
+func (r *setupRun) restorePaths() {
+	for i := len(r.pathRestores) - 1; i >= 0; i-- {
+		r.pathRestores[i]()
+	}
 }
 
 // saveProgress persists state after a tool verified, so an interrupted
@@ -695,6 +752,9 @@ func (r *setupRun) deferredPass(ctx context.Context, actions []resolver.Action, 
 		// exactly what the first attempt may have changed.
 		delete(r.pre, a.Tool)
 		results[i] = setupOneTimed(ctx, r, a)
+		if results[i].Status == outcomeInstalled {
+			r.refreshPaths(ctx)
+		}
 		if err := r.saveProgress(results[i]); err != nil {
 			// The retry verified but its progress cannot be
 			// recorded; further retries would meet the same
@@ -1614,69 +1674,70 @@ func withBinOnPath(dir string) func() {
 	}
 }
 
-// binOnPathFor prepends every destination this run's strategies install into,
-// and returns the restore functions.
+// destinationDirs is every directory the named strategies install
+// into, $AES_HOME/bin first, deduplicated, as the registry reports
+// them right now. It is the one computation behind both the
+// one-shot PATH sweep (binOnPathForStrategies, for verify/doctor)
+// and setup's mid-run refresh (refreshPaths): two computations of
+// "where does this strategy put its binaries" is the shape this
+// project has paid for four times.
 //
-// The directories come from the registry — the same DestinationFor call
-// envgen makes when it writes env.sh — so "where does this strategy put its
-// binaries" has one answer in the codebase rather than a second, hand-written
-// one here.
+// $AES_HOME/bin is unconditional: it is the directory the release
+// strategy owns, and a run that installs nothing from that strategy
+// still verifies tools that live there. A caller with no registry
+// is a test double, not a reason to stop looking where aes
+// installs, so the AES bin directory is returned even then.
 //
-// It is not only $AES_HOME/bin, and the difference is the whole point: a
-// `go install` tool lands in $GOBIN or $GOPATH/bin, cargo in ~/.cargo/bin,
-// and neither is on PATH before env.sh is sourced. Prepending only
-// $AES_HOME/bin made a successful go install report "installed but
-// verification says missing" whenever HOME was not the developer's.
-//
-// A directory is skipped when the registry reports it cannot be resolved
-// (npm without a reachable npm, say). An empty string on PATH is worse than a
-// missing one: it means the current directory to some shells, so a tool
-// "found" there is whatever the user happens to be standing in.
-func binOnPathFor(app *App, actions []resolver.Action) []func() {
-	strategies := make([]string, 0, len(actions))
-	for _, a := range actions {
-		strategies = append(strategies, a.Strategy)
-	}
-	return binOnPathForStrategies(app, strategies)
-}
-
-// binOnPathForStrategies is binOnPathFor for callers that know the strategies
-// but not a resolved action list — `aes verify` has no actions, because it
-// installs nothing, and it still has to find what a previous run installed.
-//
-// The two callers exist because the same defect had two halves. `aes setup`
-// could not see a go-install tool for the length of its own run, and `aes
-// verify` — a separate process, verifying what that run left behind — could
-// not see it either. Fixing one and not the other moves the failure one step
-// later rather than away, which is what the darwin proof showed on its second
-// run: install passed, and verification of the same tool still reported
-// missing.
-func binOnPathForStrategies(app *App, strategies []string) []func() {
-	if app.Registry == nil {
-		// Still expose the AES bin directory: it needs no registry to name,
-		// and a caller with no registry is a test double, not a reason for
-		// verify to stop looking where aes installs.
-		return []func(){withBinOnPath(filepath.Join(app.Home, "bin"))}
-	}
+// A directory is skipped when the registry reports it cannot be
+// resolved (npm without a reachable npm, say). An empty string on
+// PATH is worse than a missing one: it means the current directory
+// to some shells, so a tool "found" there is whatever the user
+// happens to be standing in.
+func destinationDirs(ctx context.Context, app *App, strategies []string) []string {
 	seen := map[string]bool{}
-	var out []func()
+	var out []string
 	add := func(dir string) {
 		if dir == "" || seen[dir] {
 			return
 		}
 		seen[dir] = true
-		out = append(out, withBinOnPath(dir))
+		out = append(out, dir)
 	}
-	// $AES_HOME/bin first, unconditionally: it is the directory the release
-	// strategy owns, and a run that installs nothing from that strategy still
-	// verifies tools that live there.
 	add(filepath.Join(app.Home, "bin"))
+	if app.Registry == nil {
+		return out
+	}
 	for _, strategy := range strategies {
-		dir, ok := app.Registry.DestinationFor(context.Background(), strategy)
+		dir, ok := app.Registry.DestinationFor(ctx, strategy)
 		if !ok {
 			continue
 		}
 		add(dir)
+	}
+	return out
+}
+
+// binOnPathForStrategies prepends every destination the named
+// strategies install into, and returns the restore functions. It
+// serves the callers that know the strategies but not a resolved
+// action list — `aes verify` has no actions, because it installs
+// nothing, and it still has to find what a previous run installed.
+//
+// Setup and verify both need this because the same defect had two
+// halves. `aes setup` could not see a go-install tool for the
+// length of its own run, and `aes verify` — a separate process,
+// verifying what that run left behind — could not see it either.
+// Fixing one and not the other moves the failure one step later
+// rather than away, which is what the darwin proof showed on its
+// second run: install passed, and verification of the same tool
+// still reported missing.
+//
+// Setup itself sweeps through refreshPaths instead, which re-asks
+// mid-run; the directories come from destinationDirs either way.
+func binOnPathForStrategies(app *App, strategies []string) []func() {
+	var out []func()
+	for _, dir := range destinationDirs(context.Background(), app, strategies) {
+		out = append(out, withBinOnPath(dir))
 	}
 	return out
 }
