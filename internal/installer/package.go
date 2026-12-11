@@ -20,6 +20,7 @@ import (
 
 	"github.com/quangdang46/agents_environment_setup/internal/exec"
 	"github.com/quangdang46/agents_environment_setup/internal/manifest"
+	"github.com/quangdang46/agents_environment_setup/internal/platform"
 )
 
 // defaultKeyringsDir is where apt reads installed repository keys from. It is
@@ -177,6 +178,12 @@ type PackageInstaller struct {
 	// constant so a test can point it at a read-only directory and observe the
 	// failure the way a non-root user would, without needing root to do it.
 	KeyringsDir string
+
+	// HTTPClient fetches declared apt-source keyrings. Nil means
+	// http.DefaultClient. It is a field so a test can serve a
+	// keyring over a local TLS server the default client would
+	// (correctly) refuse to trust.
+	HTTPClient *http.Client
 
 	// In is read for the interactive confirmation. Defaults to os.Stdin.
 	// EOF or a non-affirmative answer means no.
@@ -1567,15 +1574,13 @@ func (p *PackageInstaller) sharedReader(in io.Reader) *bufio.Reader {
 	return p.reader
 }
 
-// isTerminalFile reports whether f is a character device a person
-// could type on. A pipe or a regular file is not: reading a
-// confirmation from either is either a hang or an answer nobody gave.
+// isTerminalFile reports whether f is a terminal a person could
+// type on, by the kernel's answer (platform.IsTerminal). A pipe, a
+// regular file and /dev/null are not: reading a confirmation from
+// any of them is either a hang or an answer nobody gave, and
+// ModeCharDevice cannot tell /dev/null from a tty (retest B-7).
 func isTerminalFile(f *os.File) bool {
-	info, err := f.Stat()
-	if err != nil {
-		return false
-	}
-	return info.Mode()&os.ModeCharDevice != 0
+	return platform.IsTerminal(f)
 }
 
 func (p *PackageInstaller) printf(format string, args ...any) {
@@ -2011,7 +2016,7 @@ func (p *PackageInstaller) prepareAptSourceFiles(ctx context.Context, a Action, 
 		cleanup()
 		return nil, fmt.Errorf("aes: %s: create temp keyring: %w", a.Tool, err)
 	}
-	if err := downloadFile(ctx, src.KeyringURL, f); err != nil {
+	if err := p.downloadKeyring(ctx, src.KeyringURL, f); err != nil {
 		f.Close()
 		cleanup()
 		return nil, fmt.Errorf("aes: %s: fetch the apt keyring: %w", a.Tool, err)
@@ -2130,7 +2135,7 @@ func (p *PackageInstaller) RunAptPreamble(ctx context.Context, works []AptWork, 
 	return p.EnsureAptUpdate(ctx, manual)
 }
 
-// downloadFile streams url to dest, refusing to write more than maxAssetBytes.
+// downloadKeyring streams url to dest, refusing to write more than maxAssetBytes.
 //
 // Like the github-release path, transient network failures are retried on
 // the fixed schedule in retry.go. The retried unit is the unprivileged HTTP
@@ -2138,8 +2143,12 @@ func (p *PackageInstaller) RunAptPreamble(ctx context.Context, works []AptWork, 
 // cannot re-invoke a privilege path and does not conflict with the no-retry
 // rule on apt-get itself. Verification stays outside the boundary: the
 // caller checks the keyring digest after this returns.
-func downloadFile(ctx context.Context, url string, dest *os.File) error {
-	return doDownloadWithRetry(ctx, http.DefaultClient, url, dest, nil)
+func (p *PackageInstaller) downloadKeyring(ctx context.Context, url string, dest *os.File) error {
+	client := p.HTTPClient
+	if client == nil {
+		client = http.DefaultClient
+	}
+	return doDownloadWithRetry(ctx, client, url, dest, nil)
 }
 
 // verifyFile checks the sha256 of path against want, which must be lowercase hex.

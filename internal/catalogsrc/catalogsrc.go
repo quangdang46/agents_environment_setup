@@ -145,7 +145,7 @@ func (c *Catalog) Release() {
 // guarantee does not depend on where the bytes land.
 func (r *Resolver) Resolve(ctx context.Context, mode Mode, persist bool) (*Catalog, error) {
 	if mode == ModeEmbedded {
-		return r.embedded()
+		return r.embedded(persist)
 	}
 
 	// A source checkout wins over remote: the working tree IS the catalog
@@ -175,7 +175,7 @@ func (r *Resolver) Resolve(ctx context.Context, mode Mode, persist bool) (*Catal
 		}, nil
 	}
 
-	emb, eerr := r.embedded()
+	emb, eerr := r.embedded(persist)
 	if eerr != nil {
 		return nil, fmt.Errorf("%s, and the embedded catalog failed too: %w", note, eerr)
 	}
@@ -539,13 +539,35 @@ func (r *Resolver) newestCached() (root, tag string, ok bool) {
 // embedded materialises the compiled-in catalog under
 // <AESHome>/share/<version>/tools, the same layout a released binary has
 // always used.
-func (r *Resolver) embedded() (*Catalog, error) {
+func (r *Resolver) embedded(persist bool) (*Catalog, error) {
 	if r.Embedded == nil {
 		return nil, errors.New("no embedded catalog is available in this build")
 	}
 	catalogRoot := filepath.Join(r.AESHome, "share", r.Version, "tools")
 	if isPopulated(catalogRoot) {
+		// Already materialised by an earlier run: reading it writes
+		// nothing, so a dry run may use it as-is.
 		return &Catalog{Root: catalogRoot, Source: embeddedSource(r.Version)}, nil
+	}
+	if !persist {
+		// I6: a dry run changes nothing. Materialising into
+		// AES_HOME wrote ~70 files on a `--dry-run` (retest B-9);
+		// stage into a temp directory instead and let Release
+		// remove it, exactly as a non-persisting remote fetch does.
+		tmp, err := os.MkdirTemp("", "aes-embedded-catalog-")
+		if err != nil {
+			return nil, fmt.Errorf("preparing the embedded catalog: %w", err)
+		}
+		root := filepath.Join(tmp, "tools")
+		if err := materialise(r.Embedded, root); err != nil {
+			os.RemoveAll(tmp)
+			return nil, fmt.Errorf("preparing the embedded catalog: %w", err)
+		}
+		return &Catalog{
+			Root:    root,
+			Source:  embeddedSource(r.Version),
+			cleanup: func() { os.RemoveAll(tmp) },
+		}, nil
 	}
 	if err := materialise(r.Embedded, catalogRoot); err != nil {
 		return nil, fmt.Errorf("preparing the embedded catalog: %w", err)

@@ -70,23 +70,28 @@ func buildPrivilegeBatch(ctx context.Context, app *App, rc *runContext, store *s
 	}
 	batch := &privilegeBatch{}
 	errs := map[string]error{}
-	for _, a := range actions {
+	worksByTool := map[string]installer.AptWork{}
+
+	// computeWork builds one action's privileged work, or reports
+	// that the action contributes none (already verified, drift
+	// gated, unsupported, or not privileged).
+	computeWork := func(a resolver.Action) (installer.AptWork, bool, error) {
 		tool, ok := rc.Catalog.ByName(a.Tool)
 		if !ok {
-			continue
+			return installer.AptWork{}, false, nil
 		}
 		target, supported := rc.Host.Target(tool)
 		if !supported || !manifest.RequiresPrivilege(target) {
-			continue
+			return installer.AptWork{}, false, nil
 		}
 		current, seen := pre[a.Tool]
 		if seen && current.Status == verifier.StatusOK {
-			continue
+			return installer.AptWork{}, false, nil
 		}
 		_, recorded := store.Get(a.Tool)
 		drifted := recorded && seen && current.Status == verifier.StatusMissing
 		if drifted && !f.Force {
-			continue
+			return installer.AptWork{}, false, nil
 		}
 		action := installer.Action{
 			Tool:   a.Tool,
@@ -99,18 +104,55 @@ func buildPrivilegeBatch(ctx context.Context, app *App, rc *runContext, store *s
 			// same repair evidence the install will act on.
 			BinaryMissing: seen && current.Status == verifier.StatusMissing,
 		}
-		var work installer.AptWork
-		var err error
 		if f.DryRun {
-			work = pkg.AptWorkPreview(ctx, action)
-		} else {
-			work, err = pkg.AptWorkFor(ctx, action)
+			return pkg.AptWorkPreview(ctx, action), true, nil
 		}
+		work, err := pkg.AptWorkFor(ctx, action)
+		return work, err == nil, err
+	}
+
+	for _, a := range actions {
+		work, contributes, err := computeWork(a)
 		if err != nil {
 			errs[a.Tool] = err
 			continue
 		}
-		batch.works = append(batch.works, work)
+		if contributes {
+			worksByTool[a.Tool] = work
+		}
+	}
+
+	// One retry for failed staging. Computing a work fetches and
+	// verifies the tool's apt-source keyring, and a transient fetch
+	// failure (a dropped connection, a mirror hiccup) used to
+	// silently shrink the plan: the retest's first fresh attempt
+	// printed a batch missing the apt_source steps for several
+	// tools, and only the resume plan was complete. The plan the
+	// user approves must be the plan that runs, so a staging
+	// failure gets exactly one more attempt before the batch is
+	// printed — and if it still fails, runSetup names it before
+	// any sudo prompt.
+	if !f.DryRun {
+		for _, a := range actions {
+			if _, failed := errs[a.Tool]; !failed {
+				continue
+			}
+			work, contributes, err := computeWork(a)
+			if err != nil {
+				errs[a.Tool] = err
+				continue
+			}
+			delete(errs, a.Tool)
+			if contributes {
+				worksByTool[a.Tool] = work
+			}
+		}
+	}
+
+	for _, a := range actions {
+		if work, ok := worksByTool[a.Tool]; ok {
+			batch.works = append(batch.works, work)
+		}
 	}
 	if len(batch.works) == 0 {
 		return batch, errs

@@ -332,6 +332,22 @@ func runSetup(ctx context.Context, app *App, f *Flags, extra any, args []string)
 	// and asks for nothing.
 	batch, batchErrs := buildPrivilegeBatch(ctx, app, rc, store, actions, run.pre, f)
 	run.batchErr = batchErrs
+	// A staging failure that survived the batch's retry is named
+	// now, before the batch is printed and sudo is asked: the
+	// privileged plan excludes these tools, they will fail with
+	// the staging error, and the user should learn that from one
+	// clear line rather than from a plan that quietly omits work
+	// (retest observation under #65).
+	if len(batchErrs) > 0 {
+		names := make([]string, 0, len(batchErrs))
+		for name := range batchErrs {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			pr.Warn("could not prepare %s (%v); the privileged plan excludes it and it will fail — fix the cause and re-run", name, batchErrs[name])
+		}
+	}
 
 	if f.DryRun {
 		printDryRunPlan(app, actions, rc, f.JSON || f.JSONFile != "")

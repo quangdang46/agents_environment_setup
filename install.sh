@@ -667,10 +667,15 @@ main() {
 
     if [ "$MODE" = "yes" ]; then
         # In `curl | sh`, stdin is the script pipe, already consumed. All
-        # interaction must go through the terminal device itself. Probe
-        # with a read-open: `<>` would CREATE a missing path and report a
+        # interaction must go through the terminal device itself. The
+        # probe opens the path and asks the kernel whether the fd is a
+        # terminal (`-t`): existence plus writability also match a
+        # regular file and /dev/null, and a regular file at the tty
+        # path used to pass this probe only for aes to refuse with
+        # exit 2 later (retest B-10). The `-e` guard comes first so
+        # the `<>` open cannot CREATE a missing path and report a
         # phantom terminal.
-        if [ ! -e "$TTY_PATH" ] || ! (exec 3<"$TTY_PATH") 2>/dev/null || [ ! -w "$TTY_PATH" ]; then
+        if [ ! -e "$TTY_PATH" ] || ! (exec 3<>"$TTY_PATH" && [ -t 3 ]) 2>/dev/null; then
             die_code 2 "--yes needs a terminal, but $TTY_PATH is not available. For automation use --non-interactive instead."
         fi
     fi
