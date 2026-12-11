@@ -1289,3 +1289,128 @@ func TestSetupRefreshesPathWhenADestinationAppearsMidRun(t *testing.T) {
 		t.Errorf("npm destination asked %d time(s), want it re-asked after node installed", destCalls)
 	}
 }
+
+// M9: a binary AES installed whose version probe exits 0 printing
+// no version is a broken probe/manifest, not a broken install.
+// Setup must say so and stop — the old path reinstalled it on every
+// run, verified unknown, failed, and never recorded state, forever.
+// --force is the user's override after fixing the manifest.
+func TestSetupProbeBrokenAESBinaryDoesNotReinstall(t *testing.T) {
+	h := newSetupHarness(t, toolSpec{name: "gadget", category: "utility", provides: "aes-test-gadget-bin", minVersion: "1.0"})
+	aesBin := filepath.Join(h.home, "bin", "aes-test-gadget-bin")
+	if err := os.MkdirAll(filepath.Dir(aesBin), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	// Prints no digits at all: the probe runs cleanly (exit 0) and
+	// yields no version.
+	if err := os.WriteFile(aesBin, []byte("#!/bin/sh\necho hello from gadget\n"), 0o755); err != nil {
+		t.Fatalf("write binary: %v", err)
+	}
+
+	code, sum := h.run(t, "--only", "gadget")
+	if code != ExitVerifyFailed {
+		t.Fatalf("exit = %d, want 6\n%s", code, h.stderr.String())
+	}
+	if sum == nil || len(sum.Results) != 1 {
+		t.Fatalf("summary = %+v, want one result", sum)
+	}
+	res := sum.Results[0]
+	if res.Status != outcomeFailed {
+		t.Errorf("status = %s, want failed", res.Status)
+	}
+	if !strings.Contains(res.Error, aesBin) || !strings.Contains(res.Error, "aes-test-gadget-bin --version") {
+		t.Errorf("error = %q, want it to name the binary path and the probe command", res.Error)
+	}
+	if !strings.Contains(res.Error, "reinstalling cannot fix it") {
+		t.Errorf("error = %q, want it to say reinstalling cannot fix it", res.Error)
+	}
+	if calls := h.invocations(); len(calls) != 0 {
+		t.Errorf("installer calls = %v, want none", calls)
+	}
+	if entries := h.stateEntries(t); entries["gadget"].Strategy != "" {
+		t.Errorf("state recorded gadget (%+v); a probe-broken tool writes no state", entries["gadget"])
+	}
+
+	// A second run reaches the same verdict without installing:
+	// no loop.
+	if code, _ := h.run(t, "--only", "gadget"); code != ExitVerifyFailed {
+		t.Fatalf("second run exit = %d, want 6", code)
+	}
+	if calls := h.invocations(); len(calls) != 0 {
+		t.Errorf("installer calls after second run = %v, want none", calls)
+	}
+
+	// --force is the override: the installer runs.
+	h.run(t, "--only", "gadget", "--force")
+	if calls := h.invocations(); len(calls) != 1 || calls[0] != "gadget" {
+		t.Errorf("installer calls after --force = %v, want [gadget]", calls)
+	}
+}
+
+// The same unreadable probe on a binary AES never installed — not
+// under $AES_HOME/bin, not in state — is an ordinary first install:
+// the host binary may be a different program entirely.
+func TestSetupProbeBrokenHostBinaryStillInstalls(t *testing.T) {
+	h := newSetupHarness(t, toolSpec{name: "gadget", category: "utility", provides: "aes-test-gadget-bin", minVersion: "1.0"})
+	if err := os.WriteFile(filepath.Join(h.binDir, "aes-test-gadget-bin"), []byte("#!/bin/sh\necho hello from gadget\n"), 0o755); err != nil {
+		t.Fatalf("write binary: %v", err)
+	}
+	code, sum := h.run(t, "--only", "gadget")
+	if code != ExitOK {
+		t.Fatalf("exit = %d, want 0\nstdout:\n%s\nstderr:\n%s", code, h.stdout.String(), h.stderr.String())
+	}
+	if sum == nil || len(sum.Results) != 1 || sum.Results[0].Status != outcomeInstalled {
+		t.Errorf("summary = %+v, want gadget installed over the host binary", sum)
+	}
+	if calls := h.invocations(); len(calls) != 1 {
+		t.Errorf("installer calls = %v, want [gadget]", calls)
+	}
+}
+
+// A host binary state records is AES's responsibility even outside
+// $AES_HOME/bin: the probe-broken refusal applies.
+func TestSetupProbeBrokenStateRecordedBinaryDoesNotReinstall(t *testing.T) {
+	h := newSetupHarness(t, toolSpec{name: "gadget", category: "utility", provides: "aes-test-gadget-bin", minVersion: "1.0"})
+	if err := os.WriteFile(filepath.Join(h.binDir, "aes-test-gadget-bin"), []byte("#!/bin/sh\necho hello from gadget\n"), 0o755); err != nil {
+		t.Fatalf("write binary: %v", err)
+	}
+	if err := os.MkdirAll(h.home, 0o755); err != nil {
+		t.Fatalf("mkdir home: %v", err)
+	}
+	store, err := state.Open(filepath.Join(h.home, "state.json"))
+	if err != nil {
+		t.Fatalf("open state: %v", err)
+	}
+	store.Set("gadget", state.Installed{Strategy: manifest.StrategyGo, Version: "1.2.3"})
+	if err := store.Save(); err != nil {
+		t.Fatalf("save state: %v", err)
+	}
+	code, sum := h.run(t, "--only", "gadget")
+	if code != ExitVerifyFailed {
+		t.Fatalf("exit = %d, want 6\n%s", code, h.stderr.String())
+	}
+	if sum == nil || len(sum.Results) != 1 || !strings.Contains(sum.Results[0].Error, "reinstalling cannot fix it") {
+		t.Errorf("summary = %+v, want the probe-broken refusal", sum)
+	}
+	if calls := h.invocations(); len(calls) != 0 {
+		t.Errorf("installer calls = %v, want none", calls)
+	}
+}
+
+// A probe that FAILS (non-zero exit) is not the probe-broken case:
+// it says the binary is broken, and reinstalling is the repair.
+// The old behaviour stands.
+func TestSetupProbeFailedAESBinaryStillReinstalls(t *testing.T) {
+	h := newSetupHarness(t, toolSpec{name: "gadget", category: "utility", provides: "aes-test-gadget-bin", minVersion: "1.0"})
+	aesBin := filepath.Join(h.home, "bin", "aes-test-gadget-bin")
+	if err := os.MkdirAll(filepath.Dir(aesBin), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(aesBin, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatalf("write binary: %v", err)
+	}
+	h.run(t, "--only", "gadget")
+	if calls := h.invocations(); len(calls) != 1 || calls[0] != "gadget" {
+		t.Errorf("installer calls = %v, want [gadget]: a failed probe is a broken binary, and reinstall is its repair", calls)
+	}
+}

@@ -68,6 +68,12 @@ type toolResult struct {
 	// command can carry --force, without which following the command
 	// reproduces the same failure forever.
 	Drifted bool `json:"-"`
+	// ProbeBroken marks a failure whose version probe ran cleanly
+	// and printed no version: the probe or the manifest is wrong,
+	// and reinstalling produces the same binary answering the same
+	// probe the same way. It never serializes; it exists so the
+	// deferred pass cannot retry it into a loop.
+	ProbeBroken bool `json:"-"`
 }
 
 // smokeCheck records one tool's post-install line. It is confirmation, not a
@@ -739,7 +745,7 @@ func (r *setupRun) deferredPass(ctx context.Context, actions []resolver.Action, 
 		retry := false
 		switch res.Status {
 		case outcomeFailed:
-			retry = !res.NeedsPrivilege && !res.Drifted &&
+			retry = !res.NeedsPrivilege && !res.Drifted && !res.ProbeBroken &&
 				(installer.IsTransient(errors.New(res.Error)) || isNetworkError(res.Error))
 		case outcomeSkippedBlocked:
 			retry = blockedDependency(r.rc, a.Tool, results) == ""
@@ -993,6 +999,38 @@ func setupOneInner(ctx context.Context, run *setupRun, a resolver.Action, onStar
 		return res
 	}
 
+	// A version probe that ran cleanly — exit 0, no probe error —
+	// and printed no version is a broken probe or a broken
+	// manifest, not a broken install (M9). The binary is present
+	// and runs; what is wrong is the question aes asked it.
+	// Reinstalling the same binary makes it answer the same probe
+	// the same way, so the old path — install, verify unknown,
+	// fail, reinstall next run — never converged and never
+	// recorded state.
+	//
+	// The refusal is scoped to binaries AES is responsible for:
+	// one under $AES_HOME/bin, or one state records. A same-named
+	// host binary aes never installed may be a different program
+	// entirely, and installing over it is the ordinary first
+	// install. A probe that errored (a timeout, an exec refusal)
+	// also keeps the old behaviour: it says nothing reliable
+	// about the probe's wording. --force overrides, for the user
+	// who has fixed the manifest and wants the reinstall anyway.
+	if current.Status == verifier.StatusUnknown && !current.ProbeFailed &&
+		current.ProbeError == "" && current.Version == "" && current.Path != "" && !f.Force {
+		_, inState := store.Get(a.Tool)
+		if inState || pathUnderAESBin(app.Home, current.Path) {
+			probe := ""
+			if tool.Verify != nil && tool.Verify.Version != nil {
+				probe = tool.Verify.Version.Command
+			}
+			res.Status = outcomeFailed
+			res.ProbeBroken = true
+			res.Error = fmt.Sprintf("binary present at %s but its version probe (%s) exited 0 without printing a version; the probe or the manifest is wrong and reinstalling cannot fix it", current.Path, probe)
+			return res
+		}
+	}
+
 	// Stale and drifted both mean the action is needed, but --force governs
 	// whether a *drift* may be corrected silently.
 	//
@@ -1241,6 +1279,25 @@ func setupOneInner(ctx context.Context, run *setupRun, a resolver.Action, onStar
 	}
 	recordInstalled(store, tool, target, after.Version)
 	return res
+}
+
+// pathUnderAESBin reports whether p is a binary inside
+// $AES_HOME/bin — a binary AES installed, as opposed to a same-named
+// host binary. Both sides are symlink-resolved before the Rel
+// comparison, so a bin directory reached through a symlinked home
+// still matches; the verifier makes the same comparison for its
+// shadowing walk, and the two must agree about what "AES's binary"
+// means.
+func pathUnderAESBin(home, p string) bool {
+	binDir := filepath.Join(home, "bin")
+	if resolved, err := filepath.EvalSymlinks(binDir); err == nil {
+		binDir = resolved
+	}
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		p = resolved
+	}
+	rel, err := filepath.Rel(binDir, p)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 // recordInstalled writes the entry for a tool that is present and verified.
