@@ -209,7 +209,10 @@ func aliasScopeFiles() []string {
 // the finding is that the user's shell may run something else. Nothing here is
 // broken in a way aes should refuse to run, and a diagnostic that turns a
 // healthy machine red for a stylistic choice teaches people to ignore it.
-func addAliasFindings(app *App, rc *runContext, st *state.Store, add func(string, driftKind, string, string)) {
+// scope, when non-nil, restricts the findings to the named tools: a
+// scoped doctor asserts one selection's health, and an alias shadowing
+// a tool outside it is not that selection's problem.
+func addAliasFindings(app *App, rc *runContext, st *state.Store, scope map[string]bool, add func(string, driftKind, string, string)) {
 	files := aliasScopeFiles()
 	if len(files) == 0 {
 		// No readable rc: either the shell is one aes does not parse, or there
@@ -237,6 +240,9 @@ func addAliasFindings(app *App, rc *runContext, st *state.Store, add func(string
 	tracked := map[string]bool{}
 	paths := map[string]string{}
 	for _, t := range rc.Catalog.All() {
+		if scope != nil && !scope[t.Name] {
+			continue
+		}
 		if !rc.Host.Supports(t) {
 			continue
 		}
