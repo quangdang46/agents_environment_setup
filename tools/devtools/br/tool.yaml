@@ -20,6 +20,7 @@ tested_on:
   # ubuntu:24.04 per tool, the full seven-step sequence (install, verify,
   # state, idempotent re-run, drift detected, --force reinstalls, present
   # after). 45.47s, no sequence failure.
+  - linux/arm64
 tags:
   - agent
 verify:
