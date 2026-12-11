@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"strings"
@@ -343,4 +344,415 @@ func countPriv(calls []string, substr string) int {
 		}
 	}
 	return n
+}
+
+// ---------------------------------------------------------------------------
+// R10: an apt command killed by its deadline mid-transaction leaves
+// dpkg interrupted, and every apt tool after it fails until someone
+// repairs the state. Measured on the clean-machine full run: the npm
+// install was killed at the old 10-minute ceiling mid-unpack, and
+// seven later apt tools plus the whole rerun failed with "dpkg was
+// interrupted". The repair has to happen inside the run, between the
+// failed attempt and exactly one retry.
+
+// interruptedDpkgOutput is apt's own diagnosis of the state a killed
+// apt leaves behind.
+const interruptedDpkgOutput = "E: dpkg was interrupted, you must manually run 'dpkg --configure -a' to correct the problem"
+
+// callIndex returns the index of the first call containing substr, or -1.
+func callIndex(calls []string, substr string) int {
+	for i, c := range calls {
+		if strings.Contains(c, substr) {
+			return i
+		}
+	}
+	return -1
+}
+
+func countCalls(calls []string, substr string) int {
+	n := 0
+	for _, c := range calls {
+		if strings.Contains(c, substr) {
+			n++
+		}
+	}
+	return n
+}
+
+// A deadline kill during an install repairs dpkg and retries the
+// install once, in that order — the repair between the two attempts
+// is the whole mechanism.
+func TestInstallTimeoutRepairsDpkgAndRetriesOnce(t *testing.T) {
+	t.Parallel()
+
+	var calls []string
+	installs := 0
+	p := &PackageInstaller{
+		IsRoot: func() bool { return true },
+		Out:    io.Discard,
+		RunUnprivileged: func(_ context.Context, cmd string) (exec.Result, error) {
+			calls = append(calls, cmd)
+			if strings.Contains(cmd, "install -y") && !strings.Contains(cmd, "--fix-broken") {
+				installs++
+				if installs == 1 {
+					return exec.Result{ExitCode: -1},
+						fmt.Errorf("%w after 30m0s: %s", exec.ErrTimeout, cmd)
+				}
+			}
+			return exec.Result{ExitCode: 0}, nil
+		},
+	}
+	if err := p.Install(context.Background(), pkgAction(manifest.ManagerApt, "npm")); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	if installs != 2 {
+		t.Fatalf("install attempts = %d, want 2 (killed attempt + one retry): %v", installs, calls)
+	}
+	first := callIndex(calls, "install -y")
+	repair := callIndex(calls, "dpkg --configure -a")
+	if repair < 0 {
+		t.Fatalf("no dpkg repair ran: %v", calls)
+	}
+	second := -1
+	for i := repair + 1; i < len(calls); i++ {
+		if strings.Contains(calls[i], "install -y") {
+			second = i
+			break
+		}
+	}
+	if !(first < repair && repair < second) {
+		t.Errorf("call order = %v, want install, then repair, then the retried install", calls)
+	}
+}
+
+// An install that finds dpkg already interrupted (an earlier kill,
+// another tool's crash) repairs and retries the same way: the
+// diagnosis in the output, not only a timeout of this command,
+// triggers the repair.
+func TestInstallInterruptedOutputRepairsAndRetries(t *testing.T) {
+	t.Parallel()
+
+	var calls []string
+	installs := 0
+	p := &PackageInstaller{
+		IsRoot: func() bool { return true },
+		Out:    io.Discard,
+		RunUnprivileged: func(_ context.Context, cmd string) (exec.Result, error) {
+			calls = append(calls, cmd)
+			if strings.Contains(cmd, "install -y") && !strings.Contains(cmd, "--fix-broken") {
+				installs++
+				if installs == 1 {
+					return exec.Result{ExitCode: 100, Stderr: interruptedDpkgOutput}, exec.ErrFailed
+				}
+			}
+			return exec.Result{ExitCode: 0}, nil
+		},
+	}
+	if err := p.Install(context.Background(), pkgAction(manifest.ManagerApt, "tmux")); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	if installs != 2 {
+		t.Errorf("install attempts = %d, want 2: %v", installs, calls)
+	}
+	if n := countCalls(calls, "dpkg --configure -a"); n != 1 {
+		t.Errorf("dpkg repair ran %d times, want 1: %v", n, calls)
+	}
+}
+
+// When the repair itself cannot finish, the install reports its
+// original failure with the repair's diagnosis attached — and stops.
+// A repair loop would repeat a state dpkg already said it cannot
+// fix, and a second install attempt would fail identically.
+func TestInstallRepairFailureReturnsOriginalWithoutLooping(t *testing.T) {
+	t.Parallel()
+
+	var calls []string
+	p := &PackageInstaller{
+		IsRoot: func() bool { return true },
+		Out:    io.Discard,
+		RunUnprivileged: func(_ context.Context, cmd string) (exec.Result, error) {
+			calls = append(calls, cmd)
+			switch {
+			case strings.Contains(cmd, "--fix-broken"):
+				return exec.Result{ExitCode: 100, Stderr: "E: Unable to correct problems, you have held broken packages"}, exec.ErrFailed
+			case strings.Contains(cmd, "dpkg --configure -a"):
+				return exec.Result{ExitCode: 1, Stderr: "dpkg: error processing package node-es-abstract (--configure): package is in a very bad inconsistent state"}, exec.ErrFailed
+			case strings.Contains(cmd, "install -y"):
+				return exec.Result{ExitCode: -1},
+					fmt.Errorf("%w after 30m0s: %s", exec.ErrTimeout, cmd)
+			}
+			return exec.Result{ExitCode: 0}, nil
+		},
+	}
+	err := p.Install(context.Background(), pkgAction(manifest.ManagerApt, "npm"))
+	if err == nil {
+		t.Fatal("expected the install to fail when the repair cannot finish")
+	}
+	if !errors.Is(err, exec.ErrTimeout) {
+		t.Errorf("error = %v, want the original timeout as the headline", err)
+	}
+	if !strings.Contains(err.Error(), "dpkg repair also failed") ||
+		!strings.Contains(err.Error(), "held broken packages") {
+		t.Errorf("error = %v, want the repair's own diagnosis attached", err)
+	}
+	if n := countCalls(calls, "install -y"); n != 2 {
+		// One killed install + the fix-broken command, which also
+		// spells "install -y". A retried install would make 3.
+		t.Errorf("install-shaped commands = %d, want 2 (the killed install and --fix-broken, no retry): %v", n, calls)
+	}
+	if n := countCalls(calls, "dpkg --configure -a"); n != 1 {
+		t.Errorf("configure ran %d times, want 1 (no repair loop): %v", n, calls)
+	}
+	if n := countCalls(calls, "--fix-broken"); n != 1 {
+		t.Errorf("--fix-broken ran %d times, want 1: %v", n, calls)
+	}
+}
+
+// The privileged path repairs through the same mode-respecting step:
+// non-interactive means the repair also runs under sudo -n, never a
+// fresh prompt.
+func TestPrivilegedInstallRepairsAndRetriesUnderSudoDashN(t *testing.T) {
+	t.Parallel()
+
+	var calls []string
+	installs := 0
+	p := &PackageInstaller{
+		IsRoot:         func() bool { return false },
+		NonInteractive: true,
+		Out:            io.Discard,
+		RunUnprivileged: func(context.Context, string) (exec.Result, error) {
+			return exec.Result{ExitCode: 0}, nil
+		},
+		RunPrivileged: func(_ context.Context, cmd string) (exec.Result, error) {
+			calls = append(calls, cmd)
+			if strings.Contains(cmd, "install -y") && !strings.Contains(cmd, "--fix-broken") {
+				installs++
+				if installs == 1 {
+					return exec.Result{ExitCode: 100, Stderr: interruptedDpkgOutput}, exec.ErrFailed
+				}
+			}
+			return exec.Result{ExitCode: 0}, nil
+		},
+	}
+	if err := p.Install(context.Background(), pkgAction(manifest.ManagerApt, "zsh")); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	if installs != 2 {
+		t.Fatalf("install attempts = %d, want 2: %v", installs, calls)
+	}
+	repair := ""
+	for _, c := range calls {
+		if strings.Contains(c, "dpkg --configure -a") {
+			repair = c
+		}
+	}
+	if repair == "" {
+		t.Fatalf("no repair among privileged calls %v", calls)
+	}
+	if !strings.HasPrefix(repair, "sudo -n ") {
+		t.Errorf("repair = %q, want it under sudo -n in non-interactive mode", repair)
+	}
+}
+
+// A sudo refusal is classified before any repair or retry, even when
+// the output also mentions interrupted dpkg: the refusal is the
+// failure a human fixes by running the command, and a retry here
+// would be a second password prompt wearing a repair's clothes.
+func TestSudoRefusalIsNotRepairedOrRetried(t *testing.T) {
+	t.Parallel()
+
+	var calls []string
+	p := &PackageInstaller{
+		IsRoot:         func() bool { return false },
+		NonInteractive: true,
+		Out:            io.Discard,
+		RunUnprivileged: func(context.Context, string) (exec.Result, error) {
+			return exec.Result{ExitCode: 0}, nil
+		},
+		RunPrivileged: func(_ context.Context, cmd string) (exec.Result, error) {
+			calls = append(calls, cmd)
+			if strings.Contains(cmd, "install -y") {
+				return exec.Result{ExitCode: 1, Stderr: "sudo: a password is required\n" + interruptedDpkgOutput},
+					errors.New("sudo: a password is required")
+			}
+			return exec.Result{ExitCode: 0}, nil
+		},
+	}
+	err := p.Install(context.Background(), pkgAction(manifest.ManagerApt, "jq"))
+	var pe *exec.PrivilegeError
+	if !errors.As(err, &pe) {
+		t.Fatalf("error = %v, want a PrivilegeError", err)
+	}
+	if n := countCalls(calls, "install -y"); n != 1 {
+		t.Errorf("install ran %d times, want 1 (no retry after a refusal): %v", n, calls)
+	}
+	if n := countCalls(calls, "dpkg --configure -a"); n != 0 {
+		t.Errorf("repair ran %d times after a sudo refusal, want 0: %v", n, calls)
+	}
+}
+
+// The index refresh gets the same self-repair: an update that finds
+// interrupted dpkg state repairs it and refreshes once more, instead
+// of failing every tool in the run at the preamble.
+func TestEnsureAptUpdateRepairsInterruptedDpkg(t *testing.T) {
+	t.Parallel()
+
+	var calls []string
+	updates := 0
+	p := &PackageInstaller{
+		IsRoot: func() bool { return true },
+		Out:    io.Discard,
+		RunUnprivileged: func(_ context.Context, cmd string) (exec.Result, error) {
+			calls = append(calls, cmd)
+			if strings.Contains(cmd, " update") {
+				updates++
+				if updates == 1 {
+					return exec.Result{ExitCode: 100, Stderr: interruptedDpkgOutput}, exec.ErrFailed
+				}
+			}
+			return exec.Result{ExitCode: 0}, nil
+		},
+	}
+	if err := p.EnsureAptUpdate(context.Background(), "sudo apt-get update"); err != nil {
+		t.Fatalf("EnsureAptUpdate: %v", err)
+	}
+	if updates != 2 {
+		t.Errorf("update ran %d times, want 2 (failed attempt + post-repair retry): %v", updates, calls)
+	}
+	if n := countCalls(calls, "dpkg --configure -a"); n != 1 {
+		t.Errorf("repair ran %d times, want 1: %v", n, calls)
+	}
+	if !p.aptUpdated {
+		t.Error("aptUpdated = false after a successful post-repair refresh")
+	}
+}
+
+// The repair sequence: configure first; --fix-broken only when
+// configure fails or still reports broken state. A clean configure
+// is the whole repair.
+func TestRepairDpkgSequence(t *testing.T) {
+	t.Parallel()
+
+	run := func(t *testing.T, configure func() (exec.Result, error), fixBroken func() (exec.Result, error)) ([]string, error) {
+		t.Helper()
+		var calls []string
+		p := &PackageInstaller{
+			IsRoot: func() bool { return true },
+			Out:    io.Discard,
+			RunUnprivileged: func(_ context.Context, cmd string) (exec.Result, error) {
+				calls = append(calls, cmd)
+				if strings.Contains(cmd, "--fix-broken") {
+					return fixBroken()
+				}
+				return configure()
+			},
+		}
+		err := p.RepairDpkg(context.Background(), "sudo dpkg --configure -a")
+		return calls, err
+	}
+	ok := func() (exec.Result, error) { return exec.Result{ExitCode: 0}, nil }
+
+	t.Run("clean configure is the whole repair", func(t *testing.T) {
+		calls, err := run(t, ok, ok)
+		if err != nil {
+			t.Fatalf("RepairDpkg: %v", err)
+		}
+		if len(calls) != 1 || !strings.Contains(calls[0], "dpkg --configure -a") {
+			t.Errorf("calls = %v, want only the configure step", calls)
+		}
+	})
+
+	t.Run("configure still reporting broken state falls through to fix-broken", func(t *testing.T) {
+		calls, err := run(t, func() (exec.Result, error) {
+			return exec.Result{ExitCode: 0, Stderr: "package node-es-abstract is not configured yet"}, nil
+		}, ok)
+		if err != nil {
+			t.Fatalf("RepairDpkg: %v", err)
+		}
+		if len(calls) != 2 || !strings.Contains(calls[1], "--fix-broken") {
+			t.Errorf("calls = %v, want configure then --fix-broken", calls)
+		}
+	})
+
+	t.Run("failed configure falls through to fix-broken", func(t *testing.T) {
+		calls, err := run(t, func() (exec.Result, error) {
+			return exec.Result{ExitCode: 1, Stderr: "dpkg: error processing package x (--configure)"}, exec.ErrFailed
+		}, ok)
+		if err != nil {
+			t.Fatalf("RepairDpkg: %v", err)
+		}
+		if len(calls) != 2 || !strings.Contains(calls[1], "--fix-broken") {
+			t.Errorf("calls = %v, want configure then --fix-broken", calls)
+		}
+	})
+
+	t.Run("both steps failing reports both diagnoses", func(t *testing.T) {
+		_, err := run(t, func() (exec.Result, error) {
+			return exec.Result{ExitCode: 1, Stderr: "dpkg: error processing package x (--configure)"}, exec.ErrFailed
+		}, func() (exec.Result, error) {
+			return exec.Result{ExitCode: 100, Stderr: "E: Unable to correct problems"}, exec.ErrFailed
+		})
+		if err == nil {
+			t.Fatal("expected the repair to fail")
+		}
+		if !strings.Contains(err.Error(), "error processing package x") ||
+			!strings.Contains(err.Error(), "Unable to correct problems") {
+			t.Errorf("error = %v, want both steps' diagnoses", err)
+		}
+	})
+}
+
+// The exported repair list is what the CLI prints in the privilege
+// batch, so its shape is a contract: configure first, then the
+// fix-broken step carrying the same env pin and lock timeout as
+// every other apt command.
+func TestDpkgRepairCommandsShape(t *testing.T) {
+	t.Parallel()
+
+	cmds := DpkgRepairCommands()
+	if len(cmds) != 2 {
+		t.Fatalf("DpkgRepairCommands = %v, want 2 commands", cmds)
+	}
+	if cmds[0] != "env DEBIAN_FRONTEND=noninteractive dpkg --configure -a" {
+		t.Errorf("first repair command = %q", cmds[0])
+	}
+	want := "env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get -o DPkg::Lock::Timeout=120 install -y --fix-broken"
+	if cmds[1] != want {
+		t.Errorf("second repair command = %q, want %q", cmds[1], want)
+	}
+}
+
+// An audit that errors while printing the interrupted diagnosis is
+// evidence of broken state, not a clean bill: reading err as "no
+// repair needed" is how a rerun walked back into the cascade.
+func TestDpkgNeedsRepair(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		res  exec.Result
+		err  error
+		want bool
+	}{
+		{"clean audit", exec.Result{ExitCode: 0}, nil, false},
+		{"audit lists half-configured packages", exec.Result{Stdout: "The following packages are only half configured:\n node-es-abstract\n"}, nil, true},
+		{"audit errors with the interrupted diagnosis", exec.Result{ExitCode: 100, Stderr: interruptedDpkgOutput}, exec.ErrFailed, true},
+		{"audit error text carries the marker", exec.Result{ExitCode: 100}, errors.New("dpkg was interrupted"), true},
+		{"audit fails without any marker", exec.Result{ExitCode: 1, Stderr: "dpkg: error: cannot open audit file"}, exec.ErrFailed, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &PackageInstaller{
+				Out: io.Discard,
+				RunUnprivileged: func(_ context.Context, cmd string) (exec.Result, error) {
+					if cmd != "dpkg --audit" {
+						t.Errorf("unexpected command %q", cmd)
+					}
+					return tc.res, tc.err
+				},
+			}
+			if got := p.DpkgNeedsRepair(context.Background()); got != tc.want {
+				t.Errorf("DpkgNeedsRepair = %v, want %v", got, tc.want)
+			}
+		})
+	}
 }

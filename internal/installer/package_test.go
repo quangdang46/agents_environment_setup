@@ -1074,3 +1074,179 @@ func TestAptForceFallsBackWhenTheArchiveCannotBeFetched(t *testing.T) {
 		t.Errorf("repair = %q, want --reinstall even without an archive", install)
 	}
 }
+
+// R6 (measured on the clean-machine full run): when several packages
+// own one file, `dpkg -S` prints them as a comma-separated list —
+// "dpkg-dev, docker.io: /usr/bin/zsh". Taking the whole left side as
+// one package name produced `apt-get install -y --reinstall
+// dpkg-dev, docker.io zsh`, and apt answered "Unable to locate
+// package dpkg-dev,". The owner list must be split into its names.
+func TestOwnerPackageSplitsCommaSeparatedOwners(t *testing.T) {
+	t.Parallel()
+
+	p := &PackageInstaller{
+		RunUnprivileged: func(_ context.Context, cmd string) (exec.Result, error) {
+			if !strings.HasPrefix(cmd, "dpkg -S") {
+				return exec.Result{ExitCode: 0}, nil
+			}
+			return exec.Result{Stdout: "dpkg-dev, docker.io, dpkg-dev, evil;pkg: /usr/bin/zsh\n" +
+				"systemd: /usr/bin/other\n"}, nil
+		},
+		Out: io.Discard,
+	}
+
+	// Split on commas, deduplicated, the shell-unsafe name dropped,
+	// and the line whose path is not the binary asked about ignored.
+	if got := p.ownerPackage(context.Background(), "zsh"); got != "dpkg-dev docker.io" {
+		t.Errorf("ownerPackage = %q, want %q", got, "dpkg-dev docker.io")
+	}
+}
+
+// The command the R6 bug produced must be runnable verbatim: every
+// token a package name apt can locate, in the executed install
+// command and in the manual remedy printed for a human alike.
+func TestAptForceReinstallCommandHasNoCommaPackageNames(t *testing.T) {
+	t.Parallel()
+
+	var calls []string
+	p := &PackageInstaller{
+		RunUnprivileged: func(_ context.Context, cmd string) (exec.Result, error) {
+			calls = append(calls, cmd)
+			if strings.HasPrefix(cmd, "dpkg -S") {
+				return exec.Result{Stdout: "dpkg-dev, docker.io: /usr/bin/zsh\n"}, nil
+			}
+			return exec.Result{ExitCode: 0}, nil
+		},
+		IsRoot: func() bool { return true },
+		Out:    io.Discard,
+	}
+
+	action := pkgAction(manifest.ManagerApt, "zsh")
+	action.Tool = "zsh"
+	action.Name = "zsh"
+	action.Force = true
+
+	work, err := p.AptWorkFor(context.Background(), action)
+	if err != nil {
+		t.Fatalf("AptWorkFor: %v", err)
+	}
+	if !strings.Contains(work.InstallCommand, "dpkg-dev docker.io zsh") {
+		t.Errorf("InstallCommand = %q, want it to name %q", work.InstallCommand, "dpkg-dev docker.io zsh")
+	}
+	if strings.Contains(work.InstallCommand, "dpkg-dev,") {
+		t.Errorf("InstallCommand = %q, want no comma-carrying package token", work.InstallCommand)
+	}
+	// Three named packages (two owners + zsh) scale the deadline.
+	if got := work.timeout(); got != 40*time.Minute {
+		t.Errorf("install timeout = %s, want 40m for 3 packages", got)
+	}
+
+	manual := manualAptCommand(work.SourceCommands, work.InstallCommand)
+	for _, tok := range strings.Fields(manual) {
+		if strings.Contains(tok, ",") {
+			t.Errorf("manual remedy %q carries the comma token %q; run verbatim it fails the same way", manual, tok)
+		}
+	}
+
+	if err := p.Install(context.Background(), action); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	install := findCall(calls, "install -y")
+	if install == "" {
+		t.Fatalf("no apt install among %v", calls)
+	}
+	if strings.Contains(install, "dpkg-dev,") || !strings.Contains(install, "dpkg-dev docker.io zsh") {
+		t.Errorf("executed install = %q, want the owners as separate space-separated packages", install)
+	}
+}
+
+// The apt deadline scales with the packages named and stops at the
+// cap: a one-package install gets the measured base budget, and no
+// install — however many owners a repair names — waits past 90m.
+func TestAptTimeoutForScalesAndCaps(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		n    int
+		want time.Duration
+	}{
+		{0, 30 * time.Minute},
+		{1, 30 * time.Minute},
+		{2, 35 * time.Minute},
+		{3, 40 * time.Minute},
+		{13, 90 * time.Minute},
+		{100, 90 * time.Minute},
+	} {
+		if got := aptTimeoutFor(tc.n); got != tc.want {
+			t.Errorf("aptTimeoutFor(%d) = %s, want %s", tc.n, got, tc.want)
+		}
+	}
+}
+
+// M10, brew half: a transient brew failure (a dropped connection,
+// another brew process holding the lock) retries once instead of
+// failing the tool for the whole run; a failure retrying cannot fix
+// does not retry.
+func TestBrewTransientFailureRetriesOnce(t *testing.T) {
+	t.Parallel()
+
+	t.Run("network hiccup retries and succeeds", func(t *testing.T) {
+		calls := 0
+		p := &PackageInstaller{
+			RunUnprivileged: func(_ context.Context, cmd string) (exec.Result, error) {
+				calls++
+				if calls == 1 {
+					return exec.Result{ExitCode: 1, Stderr: "curl: (56) Connection reset by peer"}, exec.ErrFailed
+				}
+				return exec.Result{ExitCode: 0}, nil
+			},
+			IsRoot: func() bool { return false },
+			Out:    io.Discard,
+		}
+		if err := p.Install(context.Background(), pkgAction(manifest.ManagerBrew, "jq")); err != nil {
+			t.Fatalf("Install: %v", err)
+		}
+		if calls != 2 {
+			t.Errorf("brew ran %d times, want 2 (first try + one retry)", calls)
+		}
+	})
+
+	t.Run("brew lock retries", func(t *testing.T) {
+		calls := 0
+		p := &PackageInstaller{
+			RunUnprivileged: func(_ context.Context, cmd string) (exec.Result, error) {
+				calls++
+				if calls == 1 {
+					return exec.Result{ExitCode: 1, Stderr: "Error: Another active Homebrew process is already in progress"}, exec.ErrFailed
+				}
+				return exec.Result{ExitCode: 0}, nil
+			},
+			IsRoot: func() bool { return false },
+			Out:    io.Discard,
+		}
+		if err := p.Install(context.Background(), pkgAction(manifest.ManagerBrew, "jq")); err != nil {
+			t.Fatalf("Install: %v", err)
+		}
+		if calls != 2 {
+			t.Errorf("brew ran %d times, want 2", calls)
+		}
+	})
+
+	t.Run("fatal failure does not retry", func(t *testing.T) {
+		calls := 0
+		p := &PackageInstaller{
+			RunUnprivileged: func(_ context.Context, cmd string) (exec.Result, error) {
+				calls++
+				return exec.Result{ExitCode: 1, Stderr: "Error: No available formula with the name \"jq\""}, exec.ErrFailed
+			},
+			IsRoot: func() bool { return false },
+			Out:    io.Discard,
+		}
+		if err := p.Install(context.Background(), pkgAction(manifest.ManagerBrew, "jq")); err == nil {
+			t.Fatal("expected the brew failure")
+		}
+		if calls != 1 {
+			t.Errorf("brew ran %d times, want 1: a missing formula is the same missing formula on a retry", calls)
+		}
+	})
+}
