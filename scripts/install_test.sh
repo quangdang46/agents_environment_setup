@@ -45,7 +45,11 @@ mkdir -p "$SERVE" "$BIN_DIR"
 command -v go >/dev/null 2>&1 || { echo "go is required to build the fixture" >&2; exit 1; }
 
 echo "building fixture ($OS/$ARCH)"
-(cd "$ROOT" && CGO_ENABLED=0 go build -o "$BIN_DIR/aes" ./cmd/aes)
+# The fixture binary must report the fixture version ("test"): install.sh
+# verifies that the downloaded binary calls itself `aes <version>`, and a
+# plain `go build` reports "dev", which is exactly the mismatch that check
+# exists to catch.
+(cd "$ROOT" && CGO_ENABLED=0 go build -ldflags "-X main.version=test" -o "$BIN_DIR/aes" ./cmd/aes)
 tar -czf "$SERVE/$ASSET" -C "$BIN_DIR" aes
 
 digest() {
@@ -205,7 +209,11 @@ PY
         *"unsafe path"*) ok "archive with a ../ entry is rejected" ;;
         *)               bad "archive with a ../ entry is rejected" "$OUT" ;;
     esac
-    if [ ! -e "$PREFIX/bin/aes" ] && [ ! -e "$WORK/evil" ]; then
+    # The prefix directory itself now exists (preflight creates it before
+    # the download), so assert on the payload: no binary placed, and no
+    # regular file named "evil" anywhere under $WORK outside the fixture
+    # server directory.
+    if [ ! -e "$PREFIX/bin/aes" ] && [ -z "$(find "$WORK" -name evil -type f 2>/dev/null)" ]; then
         ok "nothing was extracted"
     else
         bad "nothing was extracted" "binary or ../evil present"
