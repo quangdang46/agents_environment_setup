@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -1033,12 +1034,71 @@ var ErrUnsupportedShell = errors.New("unsupported shell")
 // order, so writing to a later one would be writing to a file bash
 // never opens. When none exists, .profile is created: it is the
 // portable choice and the one a bare HOME's login shell will read.
-func shellRCPaths() ([]string, error) {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return nil, fmt.Errorf("aes: cannot determine home directory: %w", err)
+// passwdPath is where loginShell and userHomeDir look up the
+// account when the environment does not say. A variable so tests
+// can point it at a fixture.
+var passwdPath = "/etc/passwd"
+
+// parsePasswd finds uid's entry in passwd-format data, returning
+// its home directory and login shell.
+func parsePasswd(data []byte, uid int) (home, shell string, ok bool) {
+	for _, line := range strings.Split(string(data), "\n") {
+		fields := strings.Split(line, ":")
+		if len(fields) < 7 {
+			continue
+		}
+		if fields[2] == strconv.Itoa(uid) {
+			return fields[5], fields[6], true
+		}
 	}
-	shell := os.Getenv("SHELL")
+	return "", "", false
+}
+
+// passwdEntry reads the current user's passwd entry, when it can.
+func passwdEntry() (home, shell string, ok bool) {
+	data, err := os.ReadFile(passwdPath)
+	if err != nil {
+		return "", "", false
+	}
+	return parsePasswd(data, os.Getuid())
+}
+
+// loginShell is the shell whose rc files aes links: $SHELL when the
+// environment names one, else the account's login shell from
+// /etc/passwd. `env -i` and cron-style invocations arrive with
+// SHELL="" and the old code refused to link anything, warning
+// "cannot tell which rc to use from SHELL=\"\"" on a machine whose
+// shell was perfectly knowable (retest B-8). A non-empty
+// unsupported SHELL (fish) still refuses: the user said which shell
+// they use, and it is not one aes links.
+func loginShell() string {
+	if shell := os.Getenv("SHELL"); shell != "" {
+		return shell
+	}
+	if _, shell, ok := passwdEntry(); ok {
+		return shell
+	}
+	return ""
+}
+
+// userHomeDir is os.UserHomeDir with the same passwd fallback, for
+// invocations where HOME is unset along with SHELL.
+func userHomeDir() (string, error) {
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return home, nil
+	}
+	if home, _, ok := passwdEntry(); ok && home != "" {
+		return home, nil
+	}
+	return "", fmt.Errorf("cannot determine home directory")
+}
+
+func shellRCPaths() ([]string, error) {
+	home, err := userHomeDir()
+	if err != nil {
+		return nil, fmt.Errorf("aes: %w", err)
+	}
+	shell := loginShell()
 	switch {
 	case strings.HasSuffix(shell, "zsh"):
 		return []string{filepath.Join(home, ".zshrc"), filepath.Join(home, ".zprofile")}, nil
@@ -1075,12 +1135,12 @@ func bashLoginRC(home string) string {
 // never installed there (a developer running a build from elsewhere)
 // and the PATH contract — the part setup owns — holds.
 func freshShellSmoke(ctx context.Context, app *App) (bool, string) {
-	shell := os.Getenv("SHELL")
+	shell := loginShell()
 	base := filepath.Base(shell)
 	if base != "bash" && base != "zsh" {
 		return true, "unsupported shell; skipped"
 	}
-	home, err := os.UserHomeDir()
+	home, err := userHomeDir()
 	if err != nil {
 		return false, fmt.Sprintf("cannot determine home directory: %v", err)
 	}

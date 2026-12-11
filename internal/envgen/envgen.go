@@ -29,30 +29,16 @@ package envgen
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
-	"time"
 
 	"github.com/quangdang46/agents_environment_setup/internal/exec"
 	"github.com/quangdang46/agents_environment_setup/internal/installer"
 	"github.com/quangdang46/agents_environment_setup/internal/manifest"
 )
-
-// npmProbeTimeout bounds the "npm prefix -g" lookup. It is a local query, so
-// anything slower means npm is not answering and we contribute nothing.
-const npmProbeTimeout = 10 * time.Second
-
-// npmBinDir asks npm where its global prefix is, returning "" when it cannot
-// be learned. A missing answer must not become a guessed directory.
-func npmBinDir() string {
-	ctx, cancel := context.WithTimeout(context.Background(), npmProbeTimeout)
-	defer cancel()
-	return installer.NPMBinDir(ctx, nil)
-}
 
 // Header is the ownership marker. Its presence is what makes a file ours to
 // rewrite; its absence is a refusal, not an oversight.
@@ -181,13 +167,12 @@ func defaultDestination(strategy, home string) (string, bool) {
 	case manifest.StrategyUV:
 		return installer.UVBinDir(), true
 	case manifest.StrategyNPM:
-		// npm's global prefix has no fixed location and can only be learned
-		// by asking npm. An empty answer contributes nothing rather than a
-		// guess — a wrong directory on PATH is worse than a missing one.
-		if dir := npmBinDir(); dir != "" {
-			return dir, true
-		}
-		return "", false
+		// npm installs into the AES prefix (NPM_CONFIG_PREFIX=$AES_HOME),
+		// so its binaries land in the AES bin directory env.sh always
+		// carries. There is no npm global prefix to discover, and
+		// asking npm for one would name a directory aes never writes
+		// to (retest B-3).
+		return aesBinDir(home), true
 	default:
 		// brew and apt already place their binaries on PATH, and any
 		// strategy we do not recognise contributes nothing rather than

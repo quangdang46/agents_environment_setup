@@ -74,6 +74,14 @@ type toolResult struct {
 	// probe the same way. It never serializes; it exists so the
 	// deferred pass cannot retry it into a loop.
 	ProbeBroken bool `json:"-"`
+	// ProbeFailed marks a failure whose post-install version probe
+	// ran and exited non-zero: the installed binary is broken, and
+	// reinstalling the same bytes produces the same verdict. It
+	// never serializes; it exists so the deferred pass decides
+	// from the failure's shape rather than from its error text,
+	// whose embedded paths carry digits ("429", "503") that the
+	// transient needles read as HTTP statuses.
+	ProbeFailed bool `json:"-"`
 }
 
 // smokeCheck records one tool's post-install line. It is confirmation, not a
@@ -332,6 +340,22 @@ func runSetup(ctx context.Context, app *App, f *Flags, extra any, args []string)
 	// and asks for nothing.
 	batch, batchErrs := buildPrivilegeBatch(ctx, app, rc, store, actions, run.pre, f)
 	run.batchErr = batchErrs
+	// A staging failure that survived the batch's retry is named
+	// now, before the batch is printed and sudo is asked: the
+	// privileged plan excludes these tools, they will fail with
+	// the staging error, and the user should learn that from one
+	// clear line rather than from a plan that quietly omits work
+	// (retest observation under #65).
+	if len(batchErrs) > 0 {
+		names := make([]string, 0, len(batchErrs))
+		for name := range batchErrs {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			pr.Warn("could not prepare %s (%v); the privileged plan excludes it and it will fail — fix the cause and re-run", name, batchErrs[name])
+		}
+	}
 
 	if f.DryRun {
 		printDryRunPlan(app, actions, rc, f.JSON || f.JSONFile != "")
@@ -745,7 +769,13 @@ func (r *setupRun) deferredPass(ctx context.Context, actions []resolver.Action, 
 		retry := false
 		switch res.Status {
 		case outcomeFailed:
-			retry = !res.NeedsPrivilege && !res.Drifted && !res.ProbeBroken &&
+			// A probe that ran and exited non-zero is a verdict
+			// about the binary, not a hiccup: the same install
+			// answers it the same way, so the text needles below
+			// never get to call it transient. They match against
+			// error text that embeds absolute paths, where a temp
+			// directory's digits read as an HTTP 429.
+			retry = !res.NeedsPrivilege && !res.Drifted && !res.ProbeBroken && !res.ProbeFailed &&
 				(installer.IsTransient(errors.New(res.Error)) || isNetworkError(res.Error))
 		case outcomeSkippedBlocked:
 			retry = blockedDependency(r.rc, a.Tool, results) == ""
@@ -1123,6 +1153,10 @@ func setupOneInner(ctx context.Context, run *setupRun, a resolver.Action, onStar
 		// flag instead would reinstall every tool on the machine whenever
 		// anyone passed --force for one of them.
 		Force: drifted,
+		// The observed fact, independent of the state cache: dpkg
+		// may hold the package on a machine whose state never
+		// recorded the tool, and only the installer can ask dpkg.
+		BinaryMissing: current.Status == verifier.StatusMissing,
 	})
 	if installErr != nil {
 		var pe *exec.PrivilegeError
@@ -1202,6 +1236,7 @@ func setupOneInner(ctx context.Context, run *setupRun, a resolver.Action, onStar
 		}
 		res.Status = outcomeFailed
 		res.Version = after.Version
+		res.ProbeFailed = after.ProbeFailed
 		if res.Error == "" {
 			// A binary that cannot be executed at all is a different fact
 			// from one that runs and prints the wrong version, and the

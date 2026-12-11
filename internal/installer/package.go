@@ -2,15 +2,16 @@ package installer
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
-	osexec "os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/quangdang46/agents_environment_setup/internal/exec"
 	"github.com/quangdang46/agents_environment_setup/internal/manifest"
+	"github.com/quangdang46/agents_environment_setup/internal/platform"
 )
 
 // defaultKeyringsDir is where apt reads installed repository keys from. It is
@@ -152,6 +154,20 @@ type PackageInstaller struct {
 	// question twenty times.
 	Preauthorized bool
 
+	// PrivilegeUnavailable records that sudo cannot be used for the
+	// rest of this run: authentication failed, the user declined the
+	// batch, no terminal exists to ask on, or sudo refused a command.
+	// It is sticky on purpose. The retest measured what non-sticky
+	// looks like: one wrong password at the batch `sudo -v`, then
+	// every apt tool prompted on its own — 15 prompts — and the run
+	// exited 6 as though apt had failed (B-5). With the flag set,
+	// each remaining apt tool reports its manual step immediately
+	// and the run exits 5: one establishment attempt, one clear
+	// message, no re-asking.
+	PrivilegeUnavailable bool
+	// PrivilegeUnavailableReason names why, for the run's narration.
+	PrivilegeUnavailableReason string
+
 	// KeepaliveInterval paces the sudo credential refresh while a run is
 	// in flight. Zero means 60s.
 	KeepaliveInterval time.Duration
@@ -162,6 +178,12 @@ type PackageInstaller struct {
 	// constant so a test can point it at a read-only directory and observe the
 	// failure the way a non-root user would, without needing root to do it.
 	KeyringsDir string
+
+	// HTTPClient fetches declared apt-source keyrings. Nil means
+	// http.DefaultClient. It is a field so a test can serve a
+	// keyring over a local TLS server the default client would
+	// (correctly) refuse to trust.
+	HTTPClient *http.Client
 
 	// In is read for the interactive confirmation. Defaults to os.Stdin.
 	// EOF or a non-affirmative answer means no.
@@ -194,16 +216,26 @@ type PackageInstaller struct {
 	// refreshes of the same index buy nothing and cost a minute.
 	aptUpdated bool
 
-	// sourcesDone records tools whose declared apt source has already
-	// been installed by the batch preamble, so installApt does not
-	// prepare it a second time.
+	// sourcesDone records apt-source identities whose shared source has
+	// already been installed by the batch preamble, so installApt does
+	// not install the same physical source a second time. It is keyed
+	// by source identity, not by tool: node and npm declare the same
+	// repository, and the repository exists once or not at all.
 	sourcesDone map[string]bool
 
 	// prepared holds apt-source files fetched and verified ahead of the
 	// privilege decision, waiting for their privileged install commands
-	// to run. Fetching and verifying need no elevation; only the final
-	// `install` into system paths does.
+	// to run, keyed by source identity. Fetching and verifying need no
+	// elevation; only the final `install` into system paths does.
 	prepared map[string]*preparedAptSource
+
+	// sourceRepos records which source identity each repository line
+	// (URL + suite) was first declared with, and by which tool. The
+	// same repository declared again with a different keyring is a
+	// contradiction apt rejects at update time; refusing it while the
+	// plan is computed keeps one bad declaration from failing every
+	// apt tool in the run.
+	sourceRepos map[string]aptSourceRepoOwner
 }
 
 // mode resolves the effective privilege mode from Mode and the legacy
@@ -231,6 +263,18 @@ func (p *PackageInstaller) out() io.Writer {
 		return p.Out
 	}
 	return os.Stderr
+}
+
+// MarkPrivilegeUnavailable makes sudo refusal sticky for the rest
+// of the run. The first reason wins: it is the one the user acted
+// on, and later refusals are consequences of it.
+func (p *PackageInstaller) MarkPrivilegeUnavailable(reason string) {
+	if p.PrivilegeUnavailable {
+		return
+	}
+	p.PrivilegeUnavailable = true
+	p.PrivilegeUnavailableReason = reason
+	p.Preauthorized = false
 }
 
 func (p *PackageInstaller) root() bool {
@@ -623,12 +667,18 @@ func (p *PackageInstaller) installApt(ctx context.Context, a Action) error {
 		return err
 	}
 	base, owners := work.InstallCommand, work.owners
-	var sourceCmds []string
-	if !p.sourcesDone[a.Tool] {
-		sourceCmds = work.SourceCommands
-		if len(sourceCmds) > 0 {
-			defer p.discardPrepared(a.Tool)
+	// The shared source is installed once per identity. When the batch
+	// preamble already installed it, this tool's remaining source work
+	// is only removing its own legacy per-tool files; the install pair
+	// must not run again.
+	sourceCmds := work.SourceCommands
+	if work.SourceID != "" && p.sourcesDone[work.SourceID] {
+		sourceCmds = nil
+		if work.legacyCleanup != "" {
+			sourceCmds = []string{work.legacyCleanup}
 		}
+	} else if work.SourceID != "" {
+		defer p.discardPrepared(work.SourceID)
 	}
 
 	// A repair has to put the file back before dpkg is allowed to touch it.
@@ -642,7 +692,7 @@ func (p *PackageInstaller) installApt(ctx context.Context, a Action) error {
 	// one command and approves one command: the whole repair, in the order it
 	// has to happen. Splitting it into two privileged steps would ask the
 	// same person to approve the same repair twice.
-	if a.Force {
+	if work.repair && !p.PrivilegeUnavailable {
 		restore, cleanup := p.aptArchiveRestore(ctx, owners)
 		defer cleanup()
 		if restore != "" {
@@ -655,7 +705,15 @@ func (p *PackageInstaller) installApt(ctx context.Context, a Action) error {
 	// refresh they require, then the install. A PrivilegeError that named
 	// only the install would send the user into an exit-5 loop, because
 	// running it changes nothing about the missing repository.
-	manual := manualAptCommand(sourceCmds, base)
+	// The manual remedy always names the full source sequence, even
+	// when this run only needs the legacy cleanup: a human running it
+	// by hand starts from whatever state the machine is in, not from
+	// this run's preamble.
+	manual := manualAptCommand(work.SourceCommands, base)
+
+	if p.PrivilegeUnavailable && !p.root() {
+		return &exec.PrivilegeError{Command: manual, NonInteractive: p.mode() == ModeNonInteractive}
+	}
 
 	// Already root: no escalation question arises. Containers and CI images
 	// land here, and it is why `aes test` needs no password.
@@ -665,7 +723,7 @@ func (p *PackageInstaller) installApt(ctx context.Context, a Action) error {
 	// would have it claim an Authorization it never earned, and the gate would
 	// stop meaning anything the first time it was passed something true.
 	if p.root() {
-		if err := p.runSourceCommands(ctx, a.Tool, sourceCmds, manual); err != nil {
+		if err := p.runSourceCommands(ctx, work, sourceCmds, manual); err != nil {
 			return err
 		}
 		if err := p.EnsureAptUpdate(ctx, manual); err != nil {
@@ -708,7 +766,7 @@ func (p *PackageInstaller) installApt(ctx context.Context, a Action) error {
 		if p.Preauthorized {
 			p.printf("aes: running privileged command: sudo %s\n", base)
 		}
-		if err := p.runSourceCommands(ctx, a.Tool, sourceCmds, manual); err != nil {
+		if err := p.runSourceCommands(ctx, work, sourceCmds, manual); err != nil {
 			return p.printManualOnPrivilege(a.Tool, manual, err)
 		}
 		if err := p.EnsureAptUpdate(ctx, manual); err != nil {
@@ -730,7 +788,7 @@ func (p *PackageInstaller) installApt(ctx context.Context, a Action) error {
 		}
 		return err
 	}
-	if err := p.runSourceCommands(ctx, a.Tool, sourceCmds, manual); err != nil {
+	if err := p.runSourceCommands(ctx, work, sourceCmds, manual); err != nil {
 		return err
 	}
 	if err := p.EnsureAptUpdate(ctx, manual); err != nil {
@@ -752,8 +810,11 @@ func (p *PackageInstaller) installApt(ctx context.Context, a Action) error {
 //
 // The deadline is computed here, from the same package list the
 // command names, so the timeout and the command cannot disagree
-// about how much work the install is (see aptTimeoutFor).
-func (p *PackageInstaller) aptInstallCommand(ctx context.Context, a Action) (string, []string, time.Duration) {
+// about how much work the install is (see aptTimeoutFor). The
+// repair verdict is computed here too, from dpkg's own record, so
+// the command and the archive restore cannot disagree about
+// whether this is a re-extraction.
+func (p *PackageInstaller) aptInstallCommand(ctx context.Context, a Action) (string, []string, bool, time.Duration) {
 	pkg := a.Target.Package
 	base := aptEnvPrefix + "apt-get " + aptLockOption + " install -y"
 	// pkgs is every package the command names, in the order it names them:
@@ -773,7 +834,29 @@ func (p *PackageInstaller) aptInstallCommand(ctx context.Context, a Action) (str
 	// dpkg says which package owns it. Restoring files that were never lost
 	// is how a repair touches a machine it had no business touching.
 	owners := []string{}
-	if a.Force {
+
+	// A repair is a re-extraction, and two different facts call for
+	// one. Force is the caller's decision: state recorded the tool,
+	// the binary is gone, --force said correct it. BinaryMissing
+	// with the package still in dpkg's database is the same physical
+	// situation with no state record behind it — the binary was
+	// deleted out from under dpkg on a machine aes never recorded.
+	// A plain `apt-get install -y` is a no-op there ("already the
+	// newest version"), the install reports success, and
+	// verification still says missing: plain setup and --force both
+	// failed to converge in the retest (B-6). dpkg's own record is
+	// the evidence, so the decision reads it directly instead of
+	// trusting the state cache to have noticed.
+	repair := a.Force
+	if repair || a.BinaryMissing {
+		if owner := p.ownerPackage(ctx, a.Name); owner != "" {
+			owners = strings.Fields(owner)
+			repair = true
+		} else if a.BinaryMissing && p.dpkgPackageInstalled(ctx, pkg) {
+			repair = true
+		}
+	}
+	if repair {
 		base += " --reinstall"
 		// The owner of the binary goes alongside the named package, because
 		// --reinstall re-extracts the packages it is given and nothing else.
@@ -786,24 +869,36 @@ func (p *PackageInstaller) aptInstallCommand(ctx context.Context, a Action) (str
 		// (`postgresql-client-18` does).
 		//
 		// A FIRST install works for all three, because the named package
-		// pulls the owner in as a dependency. A FORCED REPAIR does not: the
+		// pulls the owner in as a dependency. A REPAIR does not: the
 		// reinstall restores the named package's own files, the binary the
 		// user lost lives in another package, and nothing puts it back. The
 		// repair then reports "installed but verification says missing" on a
 		// machine where the tool is still broken — the worst outcome,
 		// because it says the work was done.
-		if owner := p.ownerPackage(ctx, a.Name); owner != "" {
-			owners = strings.Fields(owner)
-			for _, o := range owners {
-				if o != pkg {
-					pkgs = append(pkgs, o)
-				}
+		for _, o := range owners {
+			if o != pkg {
+				pkgs = append(pkgs, o)
 			}
 		}
 	}
 	pkgs = append(pkgs, pkg)
 	base += " " + strings.Join(pkgs, " ")
-	return base, owners, aptTimeoutFor(len(pkgs))
+	return base, owners, repair, aptTimeoutFor(len(pkgs))
+}
+
+// dpkgPackageInstalled reports whether dpkg's database records pkg
+// as installed, whatever the filesystem currently holds. It is the
+// evidence that separates "first install" from "the package is
+// there but its files are not".
+func (p *PackageInstaller) dpkgPackageInstalled(ctx context.Context, pkg string) bool {
+	if pkg == "" {
+		return false
+	}
+	res, err := p.unprivileged()(ctx, "dpkg-query -W -f='${Status}' "+exec.ShellQuote(pkg))
+	if err != nil {
+		return false
+	}
+	return strings.Contains(res.Stdout, "install ok installed")
 }
 
 // aptUpdateCommand is the one index refresh a run performs.
@@ -925,31 +1020,37 @@ func (p *PackageInstaller) runPrivilegedStepT(ctx context.Context, cmd, manual s
 	}
 	res, err := p.privilegedT(timeout)(ctx, p.sudoPrefix()+cmd, p.sudoAuth("apt privileged step"))
 	if err != nil && (sudoRefused(res) || sudoRefusedText(err.Error())) {
+		p.MarkPrivilegeUnavailable("sudo refused a privileged command")
 		return res, &exec.PrivilegeError{Command: manual, NonInteractive: p.mode() == ModeNonInteractive}
 	}
 	return res, err
 }
 
-// runSourceCommands executes a tool's prepared apt-source writes and
-// marks the source installed. The writes are privileged steps like any
-// other: they run only here, after the privilege decision, never while
-// the source is merely being prepared.
-func (p *PackageInstaller) runSourceCommands(ctx context.Context, tool string, cmds []string, manual string) error {
+// runSourceCommands executes one work's apt-source commands and marks
+// the shared source installed when the install pair actually ran. The
+// writes are privileged steps like any other: they run only here,
+// after the privilege decision, never while the source is merely
+// being prepared.
+func (p *PackageInstaller) runSourceCommands(ctx context.Context, work AptWork, cmds []string, manual string) error {
+	installed := false
 	for _, cmd := range cmds {
 		res, err := p.runPrivilegedStep(ctx, cmd, manual)
 		if err != nil {
 			if _, ok := err.(*exec.PrivilegeError); ok {
 				return err
 			}
-			return fmt.Errorf("install %s: add apt source: %w%s", tool, err, aptFailureDetail(res))
+			return fmt.Errorf("install %s: add apt source: %w%s", work.Tool, err, aptFailureDetail(res))
+		}
+		if work.keyringDst != "" && strings.HasSuffix(cmd, " "+work.keyringDst) {
+			installed = true
 		}
 	}
-	if len(cmds) > 0 {
+	if installed && work.SourceID != "" {
 		if p.sourcesDone == nil {
 			p.sourcesDone = map[string]bool{}
 		}
-		p.sourcesDone[tool] = true
-		p.discardPrepared(tool)
+		p.sourcesDone[work.SourceID] = true
+		p.discardPrepared(work.SourceID)
 	}
 	return nil
 }
@@ -1135,6 +1236,7 @@ func (p *PackageInstaller) runApt(ctx context.Context, tool, cmd, manual string,
 			return nil
 		}
 		if sudoRefused(res) || sudoRefusedText(err.Error()) {
+			p.MarkPrivilegeUnavailable("sudo refused a privileged command")
 			p.printf("aes: could not install %s automatically. Run this yourself:\n\n    %s\n\n", tool, manual)
 			return &exec.PrivilegeError{Command: manual, NonInteractive: p.mode() == ModeNonInteractive}
 		}
@@ -1428,6 +1530,7 @@ func (p *PackageInstaller) authorize(command string) error {
 	in := p.confirmInput()
 	if f, ok := in.(*os.File); ok && !isTerminalFile(f) {
 		p.printf("aes: no terminal to confirm on; not running: sudo %s\n", command)
+		p.MarkPrivilegeUnavailable("no terminal to confirm privileged steps on")
 		return &exec.PrivilegeError{Command: "sudo " + command, NonInteractive: false}
 	}
 	p.printf("Run it now? [y/N] ")
@@ -1435,12 +1538,14 @@ func (p *PackageInstaller) authorize(command string) error {
 	if err != nil && answer == "" {
 		// EOF with nothing read: no confirmation was given.
 		p.printf("\nnot confirmed\n")
+		p.MarkPrivilegeUnavailable("privileged steps were not confirmed")
 		return &exec.PrivilegeError{Command: "sudo " + command, NonInteractive: false}
 	}
 	switch strings.ToLower(strings.TrimSpace(answer)) {
 	case "y", "yes":
 		return nil
 	default:
+		p.MarkPrivilegeUnavailable("privileged steps were not confirmed")
 		return &exec.PrivilegeError{Command: "sudo " + command, NonInteractive: false}
 	}
 }
@@ -1469,15 +1574,13 @@ func (p *PackageInstaller) sharedReader(in io.Reader) *bufio.Reader {
 	return p.reader
 }
 
-// isTerminalFile reports whether f is a character device a person
-// could type on. A pipe or a regular file is not: reading a
-// confirmation from either is either a hang or an answer nobody gave.
+// isTerminalFile reports whether f is a terminal a person could
+// type on, by the kernel's answer (platform.IsTerminal). A pipe, a
+// regular file and /dev/null are not: reading a confirmation from
+// any of them is either a hang or an answer nobody gave, and
+// ModeCharDevice cannot tell /dev/null from a tty (retest B-7).
 func isTerminalFile(f *os.File) bool {
-	info, err := f.Stat()
-	if err != nil {
-		return false
-	}
-	return info.Mode()&os.ModeCharDevice != 0
+	return platform.IsTerminal(f)
 }
 
 func (p *PackageInstaller) printf(format string, args ...any) {
@@ -1532,60 +1635,144 @@ func (p *PackageInstaller) printPrivilegeBox(tool, command string) {
 // A keyring is what makes apt accept packages from a repository at all, so an
 // unverified one is not a lesser risk than an unverified binary — it is the
 // thing that decides which binaries are acceptable.
-// dearmorKeyring converts an armored (ASCII) GPG keyring to the binary form
-// apt's signed-by= expects. It returns the input unchanged if gpg is not
-// available or the input is already binary, so a repository that publishes a
-// binary keyring keeps working and a missing gpg degrades to the previous
-// behaviour rather than failing the install.
+// dearmorKeyring converts an armored (ASCII) GPG keyring to the binary
+// form apt's signed-by= expects, in Go. It used to shell out to
+// gpg --dearmor, but staging a keyring happens before the privilege
+// decision — before gnupg can have been installed — so on a clean
+// machine the first apt-source tool failed with "gpg is not
+// installed" and only a rerun, after another tool had pulled gnupg
+// in, succeeded (retest B-2). The conversion is base64 plus a
+// CRC-24; nothing about it needs an external program, and depending
+// on install order for it was the bug.
 func dearmorKeyring(path string) ([]byte, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	// A binary keyring starts with the OpenPGP packet tag 0x99 (secret key
-	// packet, long form). An armored one starts with "-----BEGIN PGP".
-	if len(data) > 0 && data[0] == 0x99 {
-		return data, nil
+	return dearmorKeyringBytes(data)
+}
+
+// dearmorKeyringBytes decodes ASCII-armored OpenPGP key material to
+// its binary form. A binary keyring (first byte an OpenPGP packet
+// tag, high bit set) passes through unchanged. Anything else is an
+// error, never a best-effort pass-through: writing armored bytes
+// where apt expects binary produces NO_PUBKEY for a key that is
+// sitting in the file, a failure that points at the key rather than
+// at the format.
+func dearmorKeyringBytes(data []byte) ([]byte, error) {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
+		return nil, fmt.Errorf("the repository keyring is empty")
 	}
-	if _, err := osexec.LookPath("gpg"); err != nil {
-		// The bytes are ARMORED and apt's signed-by= needs the binary form.
-		// Writing the armored bytes anyway produces the one failure this
-		// whole function exists to prevent: apt reports
-		//
-		//   NO_PUBKEY FC9CA96ACA026560 ... is not signed
-		//
-		// for a key that is sitting in the file, and the message points at the
-		// key rather than at the format. Measured 2026-09-30 in a clean
-		// ubuntu:24.04 with only ca-certificates, curl and git: gpg is not
-		// installed, the keyring was written armored, and `vault` reported
-		// NO_PUBKEY for a key the manifest had already verified.
-		//
-		// So this is an error, not a best-effort pass-through. The remedy is
-		// one package, and saying so is more use than a keyring that cannot
-		// work.
-		return nil, fmt.Errorf("the repository key is armored and needs gpg to convert it, "+
-			"and gpg is not installed (apt-get install -y gnupg): %w", err)
+	if !bytes.HasPrefix(trimmed, []byte("-----BEGIN PGP")) {
+		if trimmed[0]&0x80 != 0 {
+			return data, nil
+		}
+		return nil, fmt.Errorf("the repository keyring is neither an armored PGP block nor a binary OpenPGP keyring")
 	}
-	// gpg does not write the dearmored keyring to stdout in a way a caller can
-	// capture reliably, so it is written to a file and read back. Measured on
-	// gpg 2.4.4: `--dearmor --output -` produced an empty stdout, and
-	// `--to-stdout` (the more memorable spelling) is not an option at all — gpg
-	// answers "invalid option". Both failures surface as a zero-length keyring,
-	// which reads as a corrupt download rather than a wrong flag.
-	dearmored := path + ".dearmored"
-	if err := osexec.Command("gpg", "--batch", "--yes",
-		"--dearmor", "--output", dearmored, path).Run(); err != nil {
-		return nil, fmt.Errorf("gpg --dearmor: %w", err)
+
+	var out []byte
+	rest := trimmed
+	blocks := 0
+	for {
+		begin := bytes.Index(rest, []byte("-----BEGIN PGP"))
+		if begin < 0 {
+			break
+		}
+		rest = rest[begin:]
+		block, consumed, err := decodeArmorBlock(rest)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, block...)
+		blocks++
+		rest = rest[consumed:]
 	}
-	out, err := os.ReadFile(dearmored)
-	os.Remove(dearmored)
-	if err != nil {
-		return nil, fmt.Errorf("read dearmored keyring: %w", err)
-	}
-	if len(out) == 0 {
-		return nil, fmt.Errorf("gpg --dearmor produced no output")
+	if blocks == 0 || len(out) == 0 {
+		return nil, fmt.Errorf("the repository keyring contains no decodable PGP block")
 	}
 	return out, nil
+}
+
+// decodeArmorBlock decodes one ASCII armor block starting at the
+// "-----BEGIN" line of data, returning the decoded bytes and how
+// many bytes of data the block consumed. Armor headers (Key: Value
+// lines before the blank line) are skipped; the base64 body may
+// wrap; a trailing "=XXXX" line is the CRC-24 of the decoded bytes
+// and is verified when present.
+func decodeArmorBlock(data []byte) ([]byte, int, error) {
+	lines := strings.Split(string(data), "\n")
+	consumed := 0
+	i := 0
+	advance := func() string {
+		line := strings.TrimRight(lines[i], "\r")
+		consumed += len(lines[i]) + 1
+		i++
+		return line
+	}
+	if i >= len(lines) || !strings.HasPrefix(lines[i], "-----BEGIN PGP") {
+		return nil, 0, fmt.Errorf("armored keyring does not start with a PGP header")
+	}
+	advance()
+	// Armor headers run until the first blank line.
+	for i < len(lines) {
+		line := advance()
+		if strings.TrimSpace(line) == "" {
+			break
+		}
+	}
+	var body strings.Builder
+	var crcLine string
+	ended := false
+	for i < len(lines) {
+		line := strings.TrimSpace(advance())
+		if strings.HasPrefix(line, "-----END PGP") {
+			ended = true
+			break
+		}
+		if strings.HasPrefix(line, "=") {
+			crcLine = line[1:]
+			continue
+		}
+		body.WriteString(line)
+	}
+	if !ended {
+		return nil, 0, fmt.Errorf("armored keyring block has no END line")
+	}
+	decoded, err := base64.StdEncoding.DecodeString(body.String())
+	if err != nil {
+		return nil, 0, fmt.Errorf("armored keyring body is not valid base64: %w", err)
+	}
+	if crcLine != "" {
+		want, err := base64.StdEncoding.DecodeString(crcLine)
+		if err != nil || len(want) != 3 {
+			return nil, 0, fmt.Errorf("armored keyring checksum line is malformed")
+		}
+		got := crc24(decoded)
+		if byte(got>>16) != want[0] || byte(got>>8) != want[1] || byte(got) != want[2] {
+			return nil, 0, fmt.Errorf("armored keyring checksum mismatch: the downloaded key material is damaged")
+		}
+	}
+	if consumed > len(data) {
+		consumed = len(data)
+	}
+	return decoded, consumed, nil
+}
+
+// crc24 is the OpenPGP CRC-24 (RFC 4880 §6.1): polynomial 0x1864CFB,
+// initial value 0xB704CE.
+func crc24(data []byte) uint32 {
+	crc := uint32(0xB704CE)
+	for _, c := range data {
+		crc ^= uint32(c) << 16
+		for i := 0; i < 8; i++ {
+			crc <<= 1
+			if crc&0x1000000 != 0 {
+				crc ^= 0x1864CFB
+			}
+		}
+	}
+	return crc & 0xFFFFFF
 }
 
 // AptWork is the privileged work one apt action needs, computed before
@@ -1596,8 +1783,18 @@ func dearmorKeyring(path string) ([]byte, error) {
 // every privileged command of the run before the first one executes.
 type AptWork struct {
 	Tool string
-	// SourceCommands install the declared apt source: the keyring and
-	// the sources list, into their system paths.
+	// SourceID identifies the physical apt source this work declares:
+	// one repository (URL + suite) with one keyring. Two tools
+	// declaring the same source share an ID, and the source is
+	// installed once under destinations derived from the ID — never
+	// once per tool under tool-named files, which is how apt came to
+	// refuse the whole sources set over conflicting Signed-By values
+	// (retest B-1). Empty when the tool declares no source.
+	SourceID string
+	// SourceCommands install the declared apt source: the legacy
+	// cleanup, the keyring and the sources list, into their system
+	// paths. Works sharing a SourceID carry the same install pair;
+	// execution dedupes it.
 	SourceCommands []string
 	// InstallCommand is the apt install itself.
 	InstallCommand string
@@ -1612,6 +1809,17 @@ type AptWork struct {
 	// that executes it share one budget. Zero (a hand-built
 	// AptWork in a test) falls back to the base apt timeout.
 	installTimeout time.Duration
+	// repair records that the install is a re-extraction (--reinstall)
+	// rather than a first install, so the archive restore runs.
+	repair bool
+	// legacyCleanup removes this tool's per-tool source files from
+	// the pre-dedupe naming, so a machine that ran the broken
+	// version converges instead of keeping a conflicting list.
+	legacyCleanup string
+	// keyringDst and sourcesDst are the shared destinations, kept so
+	// execution can tell the install pair from the cleanup.
+	keyringDst string
+	sourcesDst string
 }
 
 // timeout is the deadline for this work's install command.
@@ -1620,6 +1828,44 @@ func (w AptWork) timeout() time.Duration {
 		return w.installTimeout
 	}
 	return aptBaseTimeout
+}
+
+// aptSourceRepoOwner records the first declaration of a repository.
+type aptSourceRepoOwner struct {
+	id   string
+	tool string
+}
+
+// aptSourceIdentity derives the identity of a declared apt source and
+// the repository key it belongs to. The identity covers the
+// repository line (URL + suite + components, whitespace-normalized),
+// the keyring location and the pinned keyring digest: two
+// declarations with the same identity are the same physical source,
+// and two with the same repository key but different identities are a
+// contradiction.
+func aptSourceIdentity(src *manifest.AptSource) (id, repoKey string) {
+	repoKey = strings.Join(strings.Fields(src.URL), " ")
+	material := repoKey + "\n" + strings.TrimSpace(src.KeyringURL) + "\n" +
+		strings.ToLower(strings.TrimSpace(src.KeyringSHA256))
+	sum := sha256.Sum256([]byte(material))
+	return hex.EncodeToString(sum[:16]), repoKey
+}
+
+// aptSourceDestinations returns the shared system paths for a source
+// identity: one keyring and one list, named for the source rather
+// than for whichever tool happened to declare it first.
+func aptSourceDestinations(keyringsDir, id string) (keyringDst, sourcesDst string) {
+	return filepath.Join(keyringsDir, "aes-apt-source-"+id+".gpg"),
+		"/etc/apt/sources.list.d/aes-apt-source-" + id + ".list"
+}
+
+// legacyAptSourceCleanup is the command removing a tool's per-tool
+// source files from the pre-dedupe naming. The list goes first in
+// the same rm invocation's argument order is irrelevant — both files
+// disappear before the index refresh runs.
+func legacyAptSourceCleanup(keyringsDir, tool string) string {
+	return "rm -f -- /etc/apt/sources.list.d/" + tool + ".list " +
+		filepath.Join(keyringsDir, tool+"-archive-keyring.gpg")
 }
 
 // Commands returns every privileged command of this work in execution
@@ -1639,6 +1885,7 @@ func (w AptWork) Commands() []string {
 // privileged install commands to run. The files live in a temp
 // directory: nothing has touched a system path yet.
 type preparedAptSource struct {
+	id          string // source identity this preparation belongs to
 	keyringFile string // dearmored keyring bytes, ready to install
 	sourcesFile string // the sources.list line, ready to install
 	keyringDst  string
@@ -1654,8 +1901,8 @@ type preparedAptSource struct {
 // It is idempotent within a run: a second call for the same tool
 // returns the same prepared source rather than fetching again.
 func (p *PackageInstaller) AptWorkFor(ctx context.Context, a Action) (AptWork, error) {
-	install, owners, timeout := p.aptInstallCommand(ctx, a)
-	work := AptWork{Tool: a.Tool, InstallCommand: install, owners: owners, installTimeout: timeout}
+	install, owners, repair, timeout := p.aptInstallCommand(ctx, a)
+	work := AptWork{Tool: a.Tool, InstallCommand: install, owners: owners, repair: repair, installTimeout: timeout}
 	src := a.Target.AptSource
 	if src == nil || strings.TrimSpace(src.KeyringURL) == "" {
 		return work, nil
@@ -1666,11 +1913,30 @@ func (p *PackageInstaller) AptWorkFor(ctx context.Context, a Action) (AptWork, e
 		return work, fmt.Errorf("aes: %s declares apt_source.keyring_sha256 %q, which is not 64 hex characters",
 			a.Tool, src.KeyringSHA256)
 	}
-	prep, err := p.prepareAptSourceFiles(ctx, a)
+	id, repoKey := aptSourceIdentity(src)
+	if p.sourceRepos == nil {
+		p.sourceRepos = map[string]aptSourceRepoOwner{}
+	}
+	if owner, seen := p.sourceRepos[repoKey]; seen && owner.id != id {
+		return work, fmt.Errorf("aes: %s declares a conflicting apt source for %q: "+
+			"%s already declared the same repository with a different keyring, "+
+			"and apt refuses a repository signed by two different keys",
+			a.Tool, repoKey, owner.tool)
+	}
+	p.sourceRepos[repoKey] = aptSourceRepoOwner{id: id, tool: a.Tool}
+	prep, err := p.prepareAptSourceFiles(ctx, a, id)
 	if err != nil {
 		return work, err
 	}
+	dir := p.KeyringsDir
+	if dir == "" {
+		dir = defaultKeyringsDir
+	}
+	work.SourceID = id
+	work.keyringDst, work.sourcesDst = prep.keyringDst, prep.sourcesDst
+	work.legacyCleanup = legacyAptSourceCleanup(dir, a.Tool)
 	work.SourceCommands = []string{
+		work.legacyCleanup,
 		"install -D -m 644 " + prep.keyringFile + " " + prep.keyringDst,
 		"install -D -m 644 " + prep.sourcesFile + " " + prep.sourcesDst,
 	}
@@ -1684,8 +1950,8 @@ func (p *PackageInstaller) AptWorkFor(ctx context.Context, a Action) (AptWork, e
 // destinations are real; only the temp sources are placeholders, and
 // nothing runs them.
 func (p *PackageInstaller) AptWorkPreview(ctx context.Context, a Action) AptWork {
-	install, _, timeout := p.aptInstallCommand(ctx, a)
-	work := AptWork{Tool: a.Tool, InstallCommand: install, installTimeout: timeout}
+	install, _, repair, timeout := p.aptInstallCommand(ctx, a)
+	work := AptWork{Tool: a.Tool, InstallCommand: install, repair: repair, installTimeout: timeout}
 	src := a.Target.AptSource
 	if src == nil || strings.TrimSpace(src.KeyringURL) == "" {
 		return work
@@ -1694,9 +1960,15 @@ func (p *PackageInstaller) AptWorkPreview(ctx context.Context, a Action) AptWork
 	if dir == "" {
 		dir = defaultKeyringsDir
 	}
+	id, _ := aptSourceIdentity(src)
+	keyringDst, sourcesDst := aptSourceDestinations(dir, id)
+	work.SourceID = id
+	work.keyringDst, work.sourcesDst = keyringDst, sourcesDst
+	work.legacyCleanup = legacyAptSourceCleanup(dir, a.Tool)
 	work.SourceCommands = []string{
-		"install -D -m 644 <fetched-keyring> " + filepath.Join(dir, a.Tool+"-archive-keyring.gpg"),
-		"install -D -m 644 <fetched-source> /etc/apt/sources.list.d/" + a.Tool + ".list",
+		work.legacyCleanup,
+		"install -D -m 644 <fetched-keyring> " + keyringDst,
+		"install -D -m 644 <fetched-source> " + sourcesDst,
 	}
 	return work
 }
@@ -1712,8 +1984,8 @@ func (p *PackageInstaller) AptWorkPreview(ctx context.Context, a Action) AptWork
 // repository at all, so an unverified one is not a lesser risk than an
 // unverified binary — it is the thing that decides which binaries are
 // acceptable.
-func (p *PackageInstaller) prepareAptSourceFiles(ctx context.Context, a Action) (*preparedAptSource, error) {
-	if prep, ok := p.prepared[a.Tool]; ok {
+func (p *PackageInstaller) prepareAptSourceFiles(ctx context.Context, a Action, id string) (*preparedAptSource, error) {
+	if prep, ok := p.prepared[id]; ok {
 		return prep, nil
 	}
 	src := a.Target.AptSource
@@ -1721,9 +1993,10 @@ func (p *PackageInstaller) prepareAptSourceFiles(ctx context.Context, a Action) 
 	if dir == "" {
 		dir = defaultKeyringsDir
 	}
-	keyringDst := filepath.Join(dir, a.Tool+"-archive-keyring.gpg")
-	sourcesDst := "/etc/apt/sources.list.d/" + a.Tool + ".list"
-	if !shellSafePath.MatchString(keyringDst) || !shellSafePath.MatchString(sourcesDst) {
+	keyringDst, sourcesDst := aptSourceDestinations(dir, id)
+	if !shellSafePath.MatchString(keyringDst) || !shellSafePath.MatchString(sourcesDst) ||
+		!shellSafePath.MatchString(filepath.Join(dir, a.Tool+"-archive-keyring.gpg")) ||
+		!shellSafePath.MatchString("/etc/apt/sources.list.d/"+a.Tool+".list") {
 		return nil, fmt.Errorf("aes: %s: apt source destination is not shell-safe", a.Tool)
 	}
 
@@ -1743,7 +2016,7 @@ func (p *PackageInstaller) prepareAptSourceFiles(ctx context.Context, a Action) 
 		cleanup()
 		return nil, fmt.Errorf("aes: %s: create temp keyring: %w", a.Tool, err)
 	}
-	if err := downloadFile(ctx, src.KeyringURL, f); err != nil {
+	if err := p.downloadKeyring(ctx, src.KeyringURL, f); err != nil {
 		f.Close()
 		cleanup()
 		return nil, fmt.Errorf("aes: %s: fetch the apt keyring: %w", a.Tool, err)
@@ -1762,8 +2035,8 @@ func (p *PackageInstaller) prepareAptSourceFiles(ctx context.Context, a Action) 
 	// the armored form (postgresql.org does: ACCC4CF8.asc) written verbatim
 	// makes apt report NO_PUBKEY for a key that is right there in the
 	// file — the failure looks like a missing key rather than a format
-	// mismatch. gpg --dearmor converts; the key material is the same,
-	// only the envelope changes.
+	// mismatch. dearmorKeyring converts in Go; the key material is
+	// the same, only the envelope changes.
 	dearmored, err := dearmorKeyring(keyringFile)
 	if err != nil {
 		cleanup()
@@ -1782,6 +2055,7 @@ func (p *PackageInstaller) prepareAptSourceFiles(ctx context.Context, a Action) 
 	}
 
 	prep := &preparedAptSource{
+		id:          id,
 		keyringFile: keyringFile,
 		sourcesFile: sourcesFile,
 		keyringDst:  keyringDst,
@@ -1791,15 +2065,15 @@ func (p *PackageInstaller) prepareAptSourceFiles(ctx context.Context, a Action) 
 	if p.prepared == nil {
 		p.prepared = map[string]*preparedAptSource{}
 	}
-	p.prepared[a.Tool] = prep
+	p.prepared[id] = prep
 	return prep, nil
 }
 
-// discardPrepared removes a tool's prepared apt-source files.
-func (p *PackageInstaller) discardPrepared(tool string) {
-	if prep, ok := p.prepared[tool]; ok {
+// discardPrepared removes a source identity's prepared apt-source files.
+func (p *PackageInstaller) discardPrepared(id string) {
+	if prep, ok := p.prepared[id]; ok {
 		prep.cleanup()
-		delete(p.prepared, tool)
+		delete(p.prepared, id)
 	}
 }
 
@@ -1826,18 +2100,42 @@ func (p *PackageInstaller) RunAptPreamble(ctx context.Context, works []AptWork, 
 			return err
 		}
 	}
+	executed := map[string]bool{}
 	for _, w := range works {
-		if len(w.SourceCommands) == 0 || p.sourcesDone[w.Tool] {
+		if len(w.SourceCommands) == 0 {
 			continue
 		}
-		if err := p.runSourceCommands(ctx, w.Tool, w.SourceCommands, manual); err != nil {
+		// Works sharing a source identity carry the same install
+		// pair; it runs once. The per-tool legacy cleanup differs
+		// and still runs for every tool, so files left by the old
+		// per-tool naming are removed before the index refresh.
+		cmds := w.SourceCommands
+		if w.SourceID != "" && p.sourcesDone[w.SourceID] {
+			cmds = nil
+			if w.legacyCleanup != "" {
+				cmds = []string{w.legacyCleanup}
+			}
+		}
+		var pending []string
+		for _, cmd := range cmds {
+			if !executed[cmd] {
+				pending = append(pending, cmd)
+			}
+		}
+		if len(pending) == 0 {
+			continue
+		}
+		if err := p.runSourceCommands(ctx, w, pending, manual); err != nil {
 			return err
+		}
+		for _, cmd := range pending {
+			executed[cmd] = true
 		}
 	}
 	return p.EnsureAptUpdate(ctx, manual)
 }
 
-// downloadFile streams url to dest, refusing to write more than maxAssetBytes.
+// downloadKeyring streams url to dest, refusing to write more than maxAssetBytes.
 //
 // Like the github-release path, transient network failures are retried on
 // the fixed schedule in retry.go. The retried unit is the unprivileged HTTP
@@ -1845,8 +2143,12 @@ func (p *PackageInstaller) RunAptPreamble(ctx context.Context, works []AptWork, 
 // cannot re-invoke a privilege path and does not conflict with the no-retry
 // rule on apt-get itself. Verification stays outside the boundary: the
 // caller checks the keyring digest after this returns.
-func downloadFile(ctx context.Context, url string, dest *os.File) error {
-	return doDownloadWithRetry(ctx, http.DefaultClient, url, dest, nil)
+func (p *PackageInstaller) downloadKeyring(ctx context.Context, url string, dest *os.File) error {
+	client := p.HTTPClient
+	if client == nil {
+		client = http.DefaultClient
+	}
+	return doDownloadWithRetry(ctx, client, url, dest, nil)
 }
 
 // verifyFile checks the sha256 of path against want, which must be lowercase hex.

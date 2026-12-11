@@ -1250,3 +1250,166 @@ func TestBrewTransientFailureRetriesOnce(t *testing.T) {
 		}
 	})
 }
+
+// Once privilege is unavailable — authentication failed, the user
+// declined, sudo refused — every later apt install reports the
+// manual step immediately instead of asking again. The retest
+// counted 15 prompts after one wrong password because each tool
+// re-ran its own privilege path (B-5).
+func TestPrivilegeUnavailableStopsEveryAptTool(t *testing.T) {
+	t.Parallel()
+
+	rec := &recorder{}
+	unpriv, priv := rec.installers()
+	p := &PackageInstaller{
+		RunUnprivileged: unpriv,
+		RunPrivileged:   priv,
+		IsRoot:          func() bool { return false },
+		Mode:            ModeYes,
+		Out:             io.Discard,
+	}
+	p.MarkPrivilegeUnavailable("sudo authentication failed")
+
+	for _, tool := range []string{"jq", "tmux"} {
+		a := pkgAction(manifest.ManagerApt, tool)
+		a.Tool = tool
+		err := p.Install(context.Background(), a)
+		var pe *exec.PrivilegeError
+		if !errors.As(err, &pe) {
+			t.Fatalf("install %s: error = %v, want a PrivilegeError naming the manual step", tool, err)
+		}
+		if !strings.Contains(pe.Command, "install -y "+tool) {
+			t.Errorf("install %s: manual command %q does not name the install", tool, pe.Command)
+		}
+	}
+	if len(rec.privileged) != 0 {
+		t.Errorf("privileged commands ran after privilege was marked unavailable: %v", rec.privileged)
+	}
+}
+
+// A sudo refusal during one tool's install is sticky: the next tool
+// must not prompt again.
+func TestSudoRefusalIsSticky(t *testing.T) {
+	t.Parallel()
+
+	rec := &recorder{privErr: errors.New("sudo: a password is required")}
+	unpriv, priv := rec.installers()
+	p := &PackageInstaller{
+		RunUnprivileged: unpriv,
+		RunPrivileged:   priv,
+		IsRoot:          func() bool { return false },
+		Mode:            ModeYes,
+		Out:             io.Discard,
+	}
+	a := pkgAction(manifest.ManagerApt, "jq")
+	if err := p.Install(context.Background(), a); err == nil {
+		t.Fatal("install succeeded against a refusing sudo")
+	}
+	callsAfterFirst := len(rec.privileged)
+	b := pkgAction(manifest.ManagerApt, "tmux")
+	b.Tool = "tmux"
+	err := p.Install(context.Background(), b)
+	var pe *exec.PrivilegeError
+	if !errors.As(err, &pe) {
+		t.Fatalf("second install: error = %v, want a PrivilegeError", err)
+	}
+	if len(rec.privileged) != callsAfterFirst {
+		t.Errorf("the second tool invoked sudo again (%d -> %d calls); a refusal must be sticky",
+			callsAfterFirst, len(rec.privileged))
+	}
+}
+
+// dpkg can record a package as installed while its binary is gone —
+// deleted out from under dpkg. A plain `apt-get install -y` is then
+// a no-op that reports the newest version and restores nothing, so
+// the install "succeeds" and verification still says missing, on
+// plain setup and on --force alike when state never recorded the
+// tool (retest B-6). The repair decision must come from dpkg's
+// reality: package recorded + binary missing means --reinstall.
+func TestAptRepairWhenDpkgHasPackageButBinaryMissing(t *testing.T) {
+	t.Parallel()
+
+	mk := func(dpkgS string, queryOK bool) *PackageInstaller {
+		rec := &recorder{}
+		_, priv := rec.installers()
+		return &PackageInstaller{
+			RunUnprivileged: func(_ context.Context, cmd string) (exec.Result, error) {
+				switch {
+				case strings.HasPrefix(cmd, "dpkg -S"):
+					return exec.Result{Stdout: dpkgS}, nil
+				case strings.HasPrefix(cmd, "dpkg-query"):
+					if queryOK {
+						return exec.Result{Stdout: "install ok installed"}, nil
+					}
+					return exec.Result{ExitCode: 1}, errors.New("no packages found")
+				default:
+					return exec.Result{ExitCode: 0}, nil
+				}
+			},
+			RunPrivileged: priv,
+			IsRoot:        func() bool { return false },
+			Preauthorized: true,
+			Out:           io.Discard,
+		}
+	}
+
+	t.Run("owner package recorded, binary missing: reinstall", func(t *testing.T) {
+		t.Parallel()
+		p := mk("jq: /usr/bin/jq\n", true)
+		a := pkgAction(manifest.ManagerApt, "jq")
+		a.BinaryMissing = true
+		work, err := p.AptWorkFor(context.Background(), a)
+		if err != nil {
+			t.Fatalf("AptWorkFor: %v", err)
+		}
+		if !strings.Contains(work.InstallCommand, "--reinstall") {
+			t.Errorf("InstallCommand = %q, want --reinstall (dpkg has the package, the binary is gone)", work.InstallCommand)
+		}
+		if !strings.HasSuffix(work.InstallCommand, " jq") {
+			t.Errorf("InstallCommand = %q, want it to name jq", work.InstallCommand)
+		}
+	})
+
+	t.Run("owner differs from named package: both named", func(t *testing.T) {
+		t.Parallel()
+		p := mk("gpg: /usr/bin/gpg\n", true)
+		a := pkgAction(manifest.ManagerApt, "gnupg")
+		a.Tool = "gnupg"
+		a.Name = "gpg"
+		a.BinaryMissing = true
+		work, err := p.AptWorkFor(context.Background(), a)
+		if err != nil {
+			t.Fatalf("AptWorkFor: %v", err)
+		}
+		if !strings.Contains(work.InstallCommand, "--reinstall gpg gnupg") {
+			t.Errorf("InstallCommand = %q, want --reinstall naming owner gpg and package gnupg", work.InstallCommand)
+		}
+	})
+
+	t.Run("package absent from dpkg: plain first install", func(t *testing.T) {
+		t.Parallel()
+		p := mk("", false)
+		a := pkgAction(manifest.ManagerApt, "jq")
+		a.BinaryMissing = true
+		work, err := p.AptWorkFor(context.Background(), a)
+		if err != nil {
+			t.Fatalf("AptWorkFor: %v", err)
+		}
+		if strings.Contains(work.InstallCommand, "--reinstall") {
+			t.Errorf("InstallCommand = %q, want a plain first install", work.InstallCommand)
+		}
+	})
+
+	t.Run("binary present but stale: plain upgrade", func(t *testing.T) {
+		t.Parallel()
+		p := mk("jq: /usr/bin/jq\n", true)
+		a := pkgAction(manifest.ManagerApt, "jq")
+		work, err := p.AptWorkFor(context.Background(), a)
+		if err != nil {
+			t.Fatalf("AptWorkFor: %v", err)
+		}
+		if strings.Contains(work.InstallCommand, "--reinstall") {
+			t.Errorf("InstallCommand = %q, want a plain upgrade for a present binary", work.InstallCommand)
+		}
+	})
+}

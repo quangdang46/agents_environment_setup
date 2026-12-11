@@ -3,8 +3,12 @@ package cli
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	osexec "os/exec"
 	"path/filepath"
@@ -42,6 +46,9 @@ type aptHarness struct {
 	// the password but the credential cache never sticks, so every
 	// `sudo -n true` fails.
 	noCache bool
+	// authFail models a wrong password: `sudo -v` fails the way sudo
+	// does after its attempts are exhausted.
+	authFail bool
 }
 
 func newAptHarness(t *testing.T, tools ...string) *aptHarness {
@@ -96,6 +103,10 @@ func newAptHarness(t *testing.T, tools ...string) *aptHarness {
 				return exec.Result{ExitCode: 1, Stderr: "sudo: a password is required"},
 					errors.New("sudo: a password is required")
 			case cmd == "sudo -v":
+				if h.authFail {
+					return exec.Result{ExitCode: 1, Stderr: "sudo: 3 incorrect password attempts"},
+						errors.New("sudo: 3 incorrect password attempts")
+				}
 				if !h.noCache {
 					h.credsValid = true
 				}
@@ -714,5 +725,240 @@ func TestBatchCommandsPrintsTheFullDpkgRepairSequence(t *testing.T) {
 	joined := strings.Join(cmds, "\n")
 	if strings.Index(joined, "--fix-broken") > strings.Index(joined, " update") {
 		t.Errorf("batchCommands = %v, want the whole repair sequence before the index refresh", cmds)
+	}
+}
+
+// The printed batch must not name the same physical apt source twice:
+// two tools sharing one repository produce one keyring write and one
+// list write in the plan the user approves (retest B-1).
+func TestBatchCommandsDedupeSharedAptSource(t *testing.T) {
+	t.Parallel()
+
+	shared := []string{
+		"rm -f -- /etc/apt/sources.list.d/node.list /usr/share/keyrings/node-archive-keyring.gpg",
+		"install -D -m 644 /tmp/k.gpg /usr/share/keyrings/aes-apt-source-x.gpg",
+		"install -D -m 644 /tmp/s.list /etc/apt/sources.list.d/aes-apt-source-x.list",
+	}
+	batch := &privilegeBatch{works: []installer.AptWork{
+		{Tool: "node", SourceID: "x", SourceCommands: shared, InstallCommand: "apt-get install -y nodejs"},
+		{Tool: "npm", SourceID: "x", SourceCommands: []string{
+			"rm -f -- /etc/apt/sources.list.d/npm.list /usr/share/keyrings/npm-archive-keyring.gpg",
+			shared[1], shared[2],
+		}, InstallCommand: "apt-get install -y nodejs"},
+	}}
+	cmds := batchCommands(batch)
+	keyrings, lists := 0, 0
+	for _, c := range cmds {
+		if strings.Contains(c, "aes-apt-source-x.gpg") {
+			keyrings++
+		}
+		if strings.Contains(c, "aes-apt-source-x.list") {
+			lists++
+		}
+	}
+	if keyrings != 1 || lists != 1 {
+		t.Errorf("batch names the shared keyring %d times and list %d times, want 1 each: %v", keyrings, lists, cmds)
+	}
+}
+
+// A wrong sudo password ends the privileged half of the run at the
+// one establishment attempt: exit 5, no per-tool re-prompts, no
+// privileged command executed. The retest measured the opposite —
+// the batch `sudo -v` failed, then every apt tool prompted on its
+// own (15 prompts), the deferred pass prompted again, and the run
+// exited 6 as if apt itself had failed (B-5).
+func TestSetupWrongSudoPasswordExits5Once(t *testing.T) {
+	h := newAptHarness(t, "fixjq", "fixbat")
+	h.authFail = true
+	tty, err := os.CreateTemp(t.TempDir(), "tty")
+	if err != nil {
+		t.Fatalf("tty: %v", err)
+	}
+	defer tty.Close()
+	h.app.TTYFile = tty
+
+	code, sum := h.run(t, "--yes", "--only", "fixjq", "--only", "fixbat")
+	if code != ExitNeedsPrivilege {
+		t.Fatalf("exit = %d, want 5 (a human step is outstanding)\nstderr:\n%s", code, h.stderr.String())
+	}
+	if sum == nil || !sum.NeedsPrivilege {
+		t.Fatalf("summary = %+v, want needs_privilege", sum)
+	}
+	calls := h.privCalls()
+	if n := countContaining(calls, "sudo -v"); n != 1 {
+		t.Errorf("sudo -v ran %d times, want exactly 1 establishment attempt: %v", n, calls)
+	}
+	if n := countContaining(calls, "apt-get"); n != 0 {
+		t.Errorf("%d apt-get commands ran after authentication failed, want 0: %v", n, calls)
+	}
+	// Nothing may run after the failed establishment: the calls
+	// before `sudo -v` are the validity probes that lead to it.
+	for i, c := range calls {
+		if c == "sudo -v" && i != len(calls)-1 {
+			t.Errorf("privileged calls continued after the failed sudo -v: %v", calls)
+		}
+	}
+	if !strings.Contains(h.stderr.String(), "sudo authentication failed") {
+		t.Errorf("stderr does not name the authentication failure:\n%s", h.stderr.String())
+	}
+	for _, r := range sum.Results {
+		if !r.NeedsPrivilege {
+			t.Errorf("tool %s = %+v, want needs_privilege", r.Name, r)
+		}
+	}
+}
+
+// newAptSourceHarness is an aptHarness whose single tool declares a
+// third-party apt source served by srvURL. failFirst makes the
+// keyring fetch fail that many times before succeeding — the
+// transient staging failure of the retest observation.
+func newAptSourceHarness(t *testing.T, srv *httptest.Server, sumHex string) *aptHarness {
+	t.Helper()
+	tmp := t.TempDir()
+	catRoot := filepath.Join(tmp, "catalog")
+	binDir := filepath.Join(tmp, "bin")
+	dir := filepath.Join(catRoot, "utility", "fixnode")
+	for _, d := range []string{dir, binDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	content := "name: fixnode\ndescription: fixture fixnode\ncategory: utility\n" +
+		"provides: [fixnode]\n" +
+		"install:\n  darwin:\n    strategy: package\n    manager: brew\n    package: fixnode\n" +
+		"  linux:\n    strategy: package\n    manager: apt\n    package: fixnode\n" +
+		"    apt_source:\n      url: https://deb.example.test/node nodistro main\n" +
+		"      keyring_url: " + srv.URL + "/gpg\n" +
+		"      keyring_sha256: " + sumHex + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "tool.yaml"), []byte(content), 0o644); err != nil {
+		t.Fatalf("write tool.yaml: %v", err)
+	}
+
+	h := &aptHarness{
+		home:   filepath.Join(tmp, ".aes"),
+		binDir: binDir,
+		stdout: &bytes.Buffer{},
+		stderr: &bytes.Buffer{},
+	}
+	h.pkg = &installer.PackageInstaller{
+		IsRoot:     func() bool { return false },
+		HTTPClient: srv.Client(),
+		RunUnprivileged: func(_ context.Context, cmd string) (exec.Result, error) {
+			return exec.Result{ExitCode: 0}, nil
+		},
+		RunPrivileged: func(_ context.Context, cmd string) (exec.Result, error) {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			h.privileged = append(h.privileged, cmd)
+			h.stderrAtCall = append(h.stderrAtCall, h.stderr.String())
+			switch {
+			case cmd == "sudo -n true":
+				if h.credsValid {
+					return exec.Result{ExitCode: 0}, nil
+				}
+				return exec.Result{ExitCode: 1, Stderr: "sudo: a password is required"},
+					errors.New("sudo: a password is required")
+			case cmd == "sudo -v":
+				h.credsValid = true
+				return exec.Result{ExitCode: 0}, nil
+			}
+			if strings.Contains(cmd, "install -y") {
+				fields := strings.Fields(cmd)
+				name := fields[len(fields)-1]
+				_ = os.WriteFile(filepath.Join(h.binDir, name),
+					[]byte("#!/bin/sh\necho "+name+" 1.0.0\n"), 0o755)
+			}
+			return exec.Result{ExitCode: 0}, nil
+		},
+	}
+	h.app = &App{
+		In:          strings.NewReader(""),
+		Out:         h.stdout,
+		Err:         h.stderr,
+		Home:        h.home,
+		Host:        &platform.Host{OS: platform.OSLinux, Arch: platform.ArchAMD64, Manager: platform.ManagerApt},
+		CatalogRoot: catRoot,
+		IsTTY:       func() bool { return true },
+	}
+	h.app.Registry = installer.NewRegistry(filepath.Join(h.home, "bin"))
+	h.app.Registry.Register(manifest.StrategyPackage, h.pkg)
+	t.Setenv("HOME", tmp)
+	t.Setenv("SHELL", "/bin/bash")
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return h
+}
+
+// A transient keyring-fetch failure must not silently shrink the
+// privilege plan. The retest's first fresh attempt printed a plan
+// missing the apt_source steps for several tools and only the
+// resume plan was complete (observation under #65): the batch
+// retries a failed staging once, so one dropped fetch cannot
+// produce a plan the user approves that is not the plan that runs.
+func TestStagingTransientFailureStillCompletesPlan(t *testing.T) {
+	keyring := append([]byte{0x99}, []byte("fake-binary-keyring")...)
+	sum := sha256.Sum256(keyring)
+	hits := 0
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		if hits == 1 {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write(keyring)
+	}))
+	t.Cleanup(srv.Close)
+
+	h := newAptSourceHarness(t, srv, hex.EncodeToString(sum[:]))
+	tty, err := os.CreateTemp(t.TempDir(), "tty")
+	if err != nil {
+		t.Fatalf("tty: %v", err)
+	}
+	defer tty.Close()
+	h.app.TTYFile = tty
+
+	code, sumOut := h.run(t, "--yes", "--only", "fixnode")
+	if code != ExitOK {
+		t.Fatalf("exit = %d, want 0 after the staging retry\nstderr:\n%s", code, h.stderr.String())
+	}
+	if sumOut == nil || !sumOut.OK {
+		t.Fatalf("summary = %+v, want ok", sumOut)
+	}
+	if hits < 2 {
+		t.Errorf("keyring fetched %d times, want a retry after the transient 404", hits)
+	}
+	if n := countContaining(h.privCalls(), "aes-apt-source-"); n == 0 {
+		t.Errorf("the shared apt source was never installed: %v", h.privCalls())
+	}
+}
+
+// A staging failure that does not clear is named before any sudo
+// prompt: the plan excludes the tool, the user is told so up front,
+// and the tool fails with the staging error rather than a surprise
+// mid-run.
+func TestStagingPermanentFailureWarnsBeforeSudo(t *testing.T) {
+	keyring := append([]byte{0x99}, []byte("fake-binary-keyring")...)
+	sum := sha256.Sum256(keyring)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(srv.Close)
+
+	h := newAptSourceHarness(t, srv, hex.EncodeToString(sum[:]))
+	tty, err := os.CreateTemp(t.TempDir(), "tty")
+	if err != nil {
+		t.Fatalf("tty: %v", err)
+	}
+	defer tty.Close()
+	h.app.TTYFile = tty
+
+	code, _ := h.run(t, "--yes", "--only", "fixnode")
+	if code == ExitOK {
+		t.Fatalf("exit = 0 with an unfetchable keyring\nstderr:\n%s", h.stderr.String())
+	}
+	if !strings.Contains(h.stderr.String(), "privileged plan excludes") {
+		t.Errorf("stderr does not warn that the plan excludes the tool:\n%s", h.stderr.String())
+	}
+	if n := countContaining(h.privCalls(), "sudo -v"); n != 0 {
+		t.Errorf("sudo was asked %d times for a plan with no work in it", n)
 	}
 }

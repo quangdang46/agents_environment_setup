@@ -448,3 +448,52 @@ func chdir(t *testing.T, dir string) {
 	}
 	t.Cleanup(func() { _ = os.Chdir(prev) })
 }
+
+// A dry run must change nothing (I6) — including the embedded
+// catalog. Materialising it into AES_HOME wrote ~70 files under
+// ~/.aes/share on a `--dry-run` (retest B-9); a non-persisting
+// resolve stages into a temp directory that Release removes.
+func TestEmbeddedDryRunWritesNothingToAESHome(t *testing.T) {
+	r := testResolver(t, "http://127.0.0.1:1")
+
+	cat, err := r.Resolve(context.Background(), ModeEmbedded, false)
+	if err != nil {
+		t.Fatalf("Resolve embedded dry-run: %v", err)
+	}
+	if _, err := catalog.Load(cat.Root); err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	root := cat.Root
+	cat.Release()
+
+	if entries, err := os.ReadDir(r.AESHome); err == nil && len(entries) > 0 {
+		t.Errorf("dry-run wrote into AES_HOME: %v", entries)
+	}
+	if _, err := os.Stat(root); !os.IsNotExist(err) {
+		t.Errorf("temp catalog %q still exists after Release", root)
+	}
+}
+
+// A persisting resolve still materialises into AES_HOME, and a
+// later dry run reads that copy without rewriting it.
+func TestEmbeddedPersistThenDryRunReuses(t *testing.T) {
+	r := testResolver(t, "http://127.0.0.1:1")
+
+	cat, err := r.Resolve(context.Background(), ModeEmbedded, true)
+	if err != nil {
+		t.Fatalf("Resolve embedded: %v", err)
+	}
+	cat.Release()
+	if !strings.HasPrefix(cat.Root, r.AESHome) {
+		t.Fatalf("persisting root = %q, want under AES_HOME", cat.Root)
+	}
+
+	dry, err := r.Resolve(context.Background(), ModeEmbedded, false)
+	if err != nil {
+		t.Fatalf("Resolve embedded dry-run: %v", err)
+	}
+	defer dry.Release()
+	if dry.Root != cat.Root {
+		t.Errorf("dry-run root = %q, want the materialised copy %q", dry.Root, cat.Root)
+	}
+}

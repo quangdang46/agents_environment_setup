@@ -494,10 +494,39 @@ mkdir -p "$FAKESUDO"
 printf '#!/bin/sh\necho "sudo called: $*" >> "$FAKE_LOG"\nexit 0\n' > "$FAKESUDO/sudo"
 chmod +x "$FAKESUDO/sudo"
 
-printf 'tty-marker\n' > "$WORK/faketty"
+# The --yes chain needs a REAL terminal at AES_TTY: install.sh probes
+# the fd with -t, and a regular file is refused (retest B-10). A pty
+# driver provides one and feeds the marker line once the fake setup
+# is waiting on it.
+cat > "$WORK/pty_run.py" <<'PYEOF'
+import os, pty, subprocess, sys, threading, time
+
+master, slave = pty.openpty()
+slave_name = os.ttyname(slave)
+env = dict(os.environ)
+env["AES_TTY"] = slave_name
+
+def feed():
+    log = env.get("FAKE_LOG", "")
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        try:
+            with open(log) as fh:
+                if "setup args" in fh.read():
+                    break
+        except OSError:
+            pass
+        time.sleep(0.05)
+    os.write(master, b"tty-marker\n")
+
+threading.Thread(target=feed, daemon=True).start()
+proc = subprocess.run(sys.argv[1:], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+sys.stdout.write(proc.stdout.decode("utf-8", "replace"))
+sys.exit(proc.returncode)
+PYEOF
 FAKE_LOG="$WORK/fake-yes.log"; : > "$FAKE_LOG"
 PREFIX="$WORK/chain-yes"
-RC=0; OUT=$(FAKE_LOG="$FAKE_LOG" FAKE_SETUP_RC=0 AES_TTY="$WORK/faketty" PATH="$FAKESUDO:$PATH" sh "$INSTALL_SH" --base-url "file://$FAKESRV" --version test --prefix "$PREFIX" --yes --only jq 2>&1) || RC=$?
+RC=0; OUT=$(FAKE_LOG="$FAKE_LOG" FAKE_SETUP_RC=0 PATH="$FAKESUDO:$PATH" python3 "$WORK/pty_run.py" sh "$INSTALL_SH" --base-url "file://$FAKESRV" --version test --prefix "$PREFIX" --yes --only jq 2>&1) || RC=$?
 if [ "$RC" = "0" ]; then ok "--yes chain exits 0"; else bad "--yes chain exits 0" "exit $RC: $OUT"; fi
 if grep -q 'setup args: setup --yes --only jq' "$FAKE_LOG"; then ok "--yes and --only reach aes setup"; else bad "--yes and --only reach aes setup" "$(cat "$FAKE_LOG")"; fi
 if grep -q 'setup stdin: tty-marker' "$FAKE_LOG"; then ok "setup stdin comes from the tty, not the script pipe"; else bad "setup stdin comes from the tty" "$(cat "$FAKE_LOG")"; fi
@@ -541,6 +570,15 @@ if [ "$RC" = "6" ]; then ok "scoped doctor failure exits 6"; else bad "scoped do
 PREFIX="$WORK/chain-notty"
 RC=0; OUT=$(AES_TTY="$WORK/no-such-tty" sh "$INSTALL_SH" --base-url "file://$FAKESRV" --version test --prefix "$PREFIX" --yes 2>&1) || RC=$?
 if [ "$RC" = "2" ]; then case "$OUT" in *"--non-interactive instead"*) ok "--yes without a tty is a usage error naming the alternative" ;; *) bad "--yes without a tty names the alternative" "$OUT" ;; esac; else bad "--yes without a tty is a usage error" "exit $RC: $OUT"; fi
+
+# A regular file at the tty path exists and is writable, and used to
+# pass the probe; aes then refused later with exit 2. The probe asks
+# the kernel (-t on the opened fd), so the refusal happens here,
+# naming the alternative (retest B-10).
+printf 'tty-marker\n' > "$WORK/faketty"
+PREFIX="$WORK/chain-filetty"
+RC=0; OUT=$(AES_TTY="$WORK/faketty" sh "$INSTALL_SH" --base-url "file://$FAKESRV" --version test --prefix "$PREFIX" --yes 2>&1) || RC=$?
+if [ "$RC" = "2" ]; then case "$OUT" in *"--non-interactive instead"*) ok "--yes with a regular file as tty is refused at the probe" ;; *) bad "--yes with a regular file as tty names the alternative" "$OUT" ;; esac; else bad "--yes with a regular file as tty is refused" "exit $RC: $OUT"; fi
 
 # --------------------------------------------------------------- summary
 

@@ -70,23 +70,28 @@ func buildPrivilegeBatch(ctx context.Context, app *App, rc *runContext, store *s
 	}
 	batch := &privilegeBatch{}
 	errs := map[string]error{}
-	for _, a := range actions {
+	worksByTool := map[string]installer.AptWork{}
+
+	// computeWork builds one action's privileged work, or reports
+	// that the action contributes none (already verified, drift
+	// gated, unsupported, or not privileged).
+	computeWork := func(a resolver.Action) (installer.AptWork, bool, error) {
 		tool, ok := rc.Catalog.ByName(a.Tool)
 		if !ok {
-			continue
+			return installer.AptWork{}, false, nil
 		}
 		target, supported := rc.Host.Target(tool)
 		if !supported || !manifest.RequiresPrivilege(target) {
-			continue
+			return installer.AptWork{}, false, nil
 		}
 		current, seen := pre[a.Tool]
 		if seen && current.Status == verifier.StatusOK {
-			continue
+			return installer.AptWork{}, false, nil
 		}
 		_, recorded := store.Get(a.Tool)
 		drifted := recorded && seen && current.Status == verifier.StatusMissing
 		if drifted && !f.Force {
-			continue
+			return installer.AptWork{}, false, nil
 		}
 		action := installer.Action{
 			Tool:   a.Tool,
@@ -95,19 +100,59 @@ func buildPrivilegeBatch(ctx context.Context, app *App, rc *runContext, store *s
 			Host:   rc.Host,
 			Reason: a.Reason,
 			Force:  drifted,
+			// The batch prints what will run, so it carries the
+			// same repair evidence the install will act on.
+			BinaryMissing: seen && current.Status == verifier.StatusMissing,
 		}
-		var work installer.AptWork
-		var err error
 		if f.DryRun {
-			work = pkg.AptWorkPreview(ctx, action)
-		} else {
-			work, err = pkg.AptWorkFor(ctx, action)
+			return pkg.AptWorkPreview(ctx, action), true, nil
 		}
+		work, err := pkg.AptWorkFor(ctx, action)
+		return work, err == nil, err
+	}
+
+	for _, a := range actions {
+		work, contributes, err := computeWork(a)
 		if err != nil {
 			errs[a.Tool] = err
 			continue
 		}
-		batch.works = append(batch.works, work)
+		if contributes {
+			worksByTool[a.Tool] = work
+		}
+	}
+
+	// One retry for failed staging. Computing a work fetches and
+	// verifies the tool's apt-source keyring, and a transient fetch
+	// failure (a dropped connection, a mirror hiccup) used to
+	// silently shrink the plan: the retest's first fresh attempt
+	// printed a batch missing the apt_source steps for several
+	// tools, and only the resume plan was complete. The plan the
+	// user approves must be the plan that runs, so a staging
+	// failure gets exactly one more attempt before the batch is
+	// printed — and if it still fails, runSetup names it before
+	// any sudo prompt.
+	if !f.DryRun {
+		for _, a := range actions {
+			if _, failed := errs[a.Tool]; !failed {
+				continue
+			}
+			work, contributes, err := computeWork(a)
+			if err != nil {
+				errs[a.Tool] = err
+				continue
+			}
+			delete(errs, a.Tool)
+			if contributes {
+				worksByTool[a.Tool] = work
+			}
+		}
+	}
+
+	for _, a := range actions {
+		if work, ok := worksByTool[a.Tool]; ok {
+			batch.works = append(batch.works, work)
+		}
 	}
 	if len(batch.works) == 0 {
 		return batch, errs
@@ -138,8 +183,16 @@ func batchCommands(batch *privilegeBatch) []string {
 		}
 	}
 	needsUpdate := len(batch.works) > 0
+	// Works sharing one apt source carry the same install pair; the
+	// printed plan names each physical write once (retest B-1). The
+	// per-tool legacy cleanups differ and all stay.
+	seenSource := map[string]bool{}
 	for _, w := range batch.works {
 		for _, c := range w.SourceCommands {
+			if seenSource[c] {
+				continue
+			}
+			seenSource[c] = true
 			out = append(out, "sudo "+c)
 		}
 	}
@@ -183,11 +236,18 @@ func authorizeBatch(ctx context.Context, app *App, f *Flags, batch *privilegeBat
 	case pkg.SudoValid(ctx):
 		established = true
 	case privilegeMode(f) == installer.ModeNonInteractive:
+		pkg.MarkPrivilegeUnavailable("sudo credentials are not available non-interactively")
 		pr.Warn("sudo credentials are not available; privileged steps will be reported for a human to run")
 	default:
 		established = establishSudo(ctx, app, f, pkg, pr)
 	}
 	if !established {
+		// One establishment attempt is all the run gets. Marking
+		// privilege unavailable here is what stops every apt tool
+		// from prompting on its own after the batch failed —
+		// the 15-prompt wrong-password run of retest B-5. The
+		// tools report their manual steps and the run exits 5.
+		pkg.MarkPrivilegeUnavailable("sudo credentials could not be established")
 		return noop
 	}
 
@@ -206,9 +266,11 @@ func authorizeBatch(ctx context.Context, app *App, f *Flags, batch *privilegeBat
 		var pe *exec.PrivilegeError
 		if errors.As(err, &pe) {
 			// Sudo refused mid-preamble (a credential that expired
-			// between the check and the work). Fall back to per-tool
-			// reporting rather than aborting the run.
-			pkg.Preauthorized = false
+			// between the check and the work). Privilege is
+			// unavailable for the rest of the run: the tools
+			// report their manual steps and the run exits 5,
+			// rather than each tool asking again.
+			pkg.MarkPrivilegeUnavailable("sudo refused during the privileged preamble")
 			pr.Warn("sudo refused during the privileged preamble; privileged steps will be reported for a human to run")
 			return noop
 		}
@@ -229,6 +291,7 @@ func establishSudo(ctx context.Context, app *App, f *Flags, pkg *installer.Packa
 		// No terminal to ask on. This is the B4 case: report rather
 		// than block. The batch was printed above; the installs that
 		// need it will fail with the same commands and exit 5.
+		pkg.MarkPrivilegeUnavailable("no terminal available to confirm privileged steps")
 		pr.Warn("no terminal available to confirm privileged steps; they will be reported for a human to run")
 		return false
 	}
@@ -242,11 +305,13 @@ func establishSudo(ctx context.Context, app *App, f *Flags, pkg *installer.Packa
 		answer, rerr := bufio.NewReader(tty).ReadString('\n')
 		if rerr != nil && answer == "" {
 			fmt.Fprintln(app.Err, "\nnot confirmed")
+			pkg.MarkPrivilegeUnavailable("privileged commands were not confirmed")
 			return false
 		}
 		switch strings.ToLower(strings.TrimSpace(answer)) {
 		case "y", "yes":
 		default:
+			pkg.MarkPrivilegeUnavailable("privileged commands were not confirmed")
 			pr.Warn("privileged commands not confirmed; they will be reported for a human to run")
 			return false
 		}
@@ -254,7 +319,8 @@ func establishSudo(ctx context.Context, app *App, f *Flags, pkg *installer.Packa
 
 	fmt.Fprintln(app.Err, "aes: sudo needs your password once for the commands above.")
 	if err := pkg.ValidateSudo(ctx); err != nil {
-		pr.Warn("sudo credentials could not be established; privileged steps will be reported for a human to run")
+		pkg.MarkPrivilegeUnavailable("sudo authentication failed")
+		pr.Warn("sudo authentication failed; privileged steps will be reported for a human to run and will not prompt again")
 		return false
 	}
 	return true

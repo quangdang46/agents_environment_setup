@@ -10,6 +10,8 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+
+	"github.com/quangdang46/agents_environment_setup/internal/platform"
 )
 
 // Run drives the interactive session on a real terminal.
@@ -288,14 +290,9 @@ func enterRawMode() (func(), error) {
 	}, nil
 }
 
-// IsTerminal reports whether f is an interactive terminal.
+// IsTerminal reports whether f is an interactive terminal, by the
+// kernel's answer (platform.IsTerminal): ModeCharDevice also
+// matches /dev/null (retest B-7).
 func IsTerminal(f *os.File) bool {
-	if f == nil {
-		return false
-	}
-	info, err := f.Stat()
-	if err != nil {
-		return false
-	}
-	return info.Mode()&os.ModeCharDevice != 0
+	return platform.IsTerminal(f)
 }

@@ -1414,3 +1414,31 @@ func TestSetupProbeFailedAESBinaryStillReinstalls(t *testing.T) {
 		t.Errorf("installer calls = %v, want [gadget]: a failed probe is a broken binary, and reinstall is its repair", calls)
 	}
 }
+
+// The deferred pass classifies failures by matching transient
+// needles ("429", "503", ...) against the error text — and the
+// post-install verify error embeds the binary's absolute path.
+// Digits in that path (a temp dir's random suffix, a binary named
+// ...429) therefore read as an HTTP status, and a deterministic
+// broken binary got a second, identical reinstall. The binary
+// name here carries the digits on purpose, so the collision is
+// deterministic rather than a one-in-forty temp path: a probe
+// that ran and exited non-zero is a verdict about the binary,
+// and no retry of the same install changes it.
+func TestSetupProbeFailedDoesNotRetryOnPathDigits(t *testing.T) {
+	h := newSetupHarness(t, toolSpec{name: "gadget", category: "utility", provides: "aes-test-gadget-bin429", minVersion: "1.0"})
+	aesBin := filepath.Join(h.home, "bin", "aes-test-gadget-bin429")
+	if err := os.MkdirAll(filepath.Dir(aesBin), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(aesBin, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatalf("write binary: %v", err)
+	}
+	_, sum := h.run(t, "--only", "gadget")
+	if calls := h.invocations(); len(calls) != 1 || calls[0] != "gadget" {
+		t.Errorf("installer calls = %v, want [gadget]: digits in the error's path are not a transient failure", calls)
+	}
+	if sum == nil || len(sum.Results) != 1 || sum.Results[0].Status != outcomeFailed {
+		t.Errorf("summary = %+v, want gadget failed once, honestly", sum)
+	}
+}
