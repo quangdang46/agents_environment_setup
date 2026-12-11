@@ -17,6 +17,7 @@ import (
 	"github.com/quangdang46/agents_environment_setup/internal/exec"
 	"github.com/quangdang46/agents_environment_setup/internal/installer"
 	"github.com/quangdang46/agents_environment_setup/internal/manifest"
+	"github.com/quangdang46/agents_environment_setup/internal/platform"
 	"github.com/quangdang46/agents_environment_setup/internal/state"
 )
 
@@ -157,10 +158,15 @@ func newSetupHarness(t *testing.T, specs ...toolSpec) *setupHarness {
 		}
 	}
 	h.app = &App{
-		In:          strings.NewReader(""),
-		Out:         h.stdout,
-		Err:         h.stderr,
-		Home:        h.home,
+		In:   strings.NewReader(""),
+		Out:  h.stdout,
+		Err:  h.stderr,
+		Home: h.home,
+		// Constructed, not detected, so the suite asserts the same
+		// thing on every runner: the fixtures declare both platforms,
+		// and a detected host would let the darwin and linux legs
+		// silently test different resolutions.
+		Host:        &platform.Host{OS: platform.OSLinux, Arch: platform.ArchAMD64, Manager: platform.ManagerApt},
 		CatalogRoot: catRoot,
 		IsTTY:       func() bool { return false },
 	}
