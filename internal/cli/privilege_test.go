@@ -686,3 +686,33 @@ func TestSetupLockRefusesConcurrentRun(t *testing.T) {
 		t.Errorf("stderr does not explain the lock:\n%s", h.stderr.String())
 	}
 }
+
+// The batch's repair lines come from the installer's own repair
+// sequence: the printed batch must name every privileged command
+// the preamble may run, including the --fix-broken step the
+// configure step can fall through to. A hardcoded configure line
+// here would leave that second command running unprinted.
+func TestBatchCommandsPrintsTheFullDpkgRepairSequence(t *testing.T) {
+	t.Parallel()
+
+	batch := &privilegeBatch{
+		repairDpkg: true,
+		works:      []installer.AptWork{{Tool: "jq", InstallCommand: "env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get -o DPkg::Lock::Timeout=120 install -y jq"}},
+	}
+	cmds := batchCommands(batch)
+
+	repair := installer.DpkgRepairCommands()
+	if len(cmds) < len(repair) {
+		t.Fatalf("batchCommands = %v, want the repair sequence first", cmds)
+	}
+	for i, c := range repair {
+		if cmds[i] != "sudo "+c {
+			t.Errorf("batchCommands[%d] = %q, want %q (the installer's repair sequence, under sudo)", i, cmds[i], "sudo "+c)
+		}
+	}
+	// The repair leads, then the one index refresh, then the install.
+	joined := strings.Join(cmds, "\n")
+	if strings.Index(joined, "--fix-broken") > strings.Index(joined, " update") {
+		t.Errorf("batchCommands = %v, want the whole repair sequence before the index refresh", cmds)
+	}
+}

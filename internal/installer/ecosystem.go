@@ -2,6 +2,7 @@ package installer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -61,9 +62,17 @@ type Ecosystem struct {
 	verbose    bool
 	verboseLog io.Writer
 
-	once   sync.Once
-	cached string
-	err    error
+	// retry carries the backoff schedule for transient network failures.
+	// Nil means the production schedule; tests inject a zero schedule so
+	// a retry test asserts on attempt counts, not wall time.
+	retry *retrier
+
+	// destMu guards the Destination cache. destResolved is true only
+	// after binDir produced a non-empty directory without error; an
+	// empty or failed probe is never cached (see Destination).
+	destMu       sync.Mutex
+	destCached   string
+	destResolved bool
 }
 
 // NewEcosystem builds an Ecosystem with the defaults filled in.
@@ -108,14 +117,19 @@ func (e *Ecosystem) Install(ctx context.Context, a Action) error {
 		has = host.Has
 	}
 	if !has(e.Toolchain) {
-		return fmt.Errorf("install %s: strategy %s requires %q on PATH, which is not there; declare %s as a dependency",
-			a.Tool, e.name, e.Toolchain, e.Toolchain)
+		// The remedy names the toolchain's own setup, not a dependency
+		// declaration: the catalog does declare these dependencies, and
+		// the measured failure (log 30) was the toolchain tool itself
+		// failing earlier in the run — telling the user to declare what
+		// is already declared sends them to edit a correct manifest.
+		return fmt.Errorf("install %s: strategy %s requires %q on PATH, which is not there; the %s toolchain did not produce a usable binary — re-run 'aes setup %s'",
+			a.Tool, e.name, e.Toolchain, e.Toolchain, e.toolchainTool())
 	}
 	cmd := e.Command(coord)
 	if e.verbose {
 		fmt.Fprintf(e.log(), "    → %s\n", cmd)
 	}
-	res, err := e.run()(ctx, cmd)
+	res, err := e.runWithRetry(ctx, cmd)
 	if err != nil {
 		// The captured tail goes into the ERROR, not just the log. A bare
 		// "command failed with exit code 1" tells a reader nothing they can
@@ -132,7 +146,82 @@ func (e *Ecosystem) Install(ctx context.Context, a Action) error {
 	return err
 }
 
+func (e *Ecosystem) retrier() retrier {
+	if e.retry != nil {
+		return *e.retry
+	}
+	return newRetrier()
+}
+
+// runWithRetry runs the install command, repeating it while the failure
+// looks like a transient network error (M10).
+//
+// Ecosystem installs fetch from a registry, and a registry hiccup used to
+// fail the tool outright — the retry layer covered only github-release
+// downloads. The attempt count is the download schedule's, and the waits
+// are the schedule's too: the first attempt runs immediately, then the
+// schedule's delays separate the retries.
+//
+// Three failures are never retried here. A timeout already spent the
+// full install budget; repeating it in place would triple that spend,
+// and the CLI's deferred pass (which IsTransient feeds) is the retry a
+// timeout can use. A cancelled context means the run is stopping. A
+// deterministic failure — a 404 package, a compile error — reads the
+// same on every attempt, so it returns on the first.
+func (e *Ecosystem) runWithRetry(ctx context.Context, cmd string) (exec.Result, error) {
+	r := e.retrier()
+	var res exec.Result
+	var err error
+	for i := range r.delays {
+		if i > 0 {
+			if serr := r.sleep(ctx, r.delays[i]); serr != nil {
+				return res, serr
+			}
+		}
+		res, err = e.run()(ctx, cmd)
+		if err == nil {
+			return res, nil
+		}
+		if i == len(r.delays)-1 || !ecosystemRetryable(ctx, res, err) {
+			break
+		}
+		if e.verbose {
+			fmt.Fprintf(e.log(), "    → attempt %d/%d failed (%v), retrying in %s\n",
+				i+1, len(r.delays), err, r.delays[i+1])
+		}
+	}
+	return res, err
+}
+
+// ecosystemRetryable reports whether a failed ecosystem install is worth
+// repeating in place: the output names a transient network failure, and
+// the failure is neither a timeout nor a cancellation.
+func ecosystemRetryable(ctx context.Context, res exec.Result, err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, exec.ErrTimeout) {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+		return false
+	}
+	return ecosystemTransientOutput(res.Stdout + "\n" + res.Stderr + "\n" + err.Error())
+}
+
 func (e *Ecosystem) failureIndent() string { return "    " }
+
+// toolchainTool is the catalog tool that provides the toolchain
+// binary, for remedies that name a setup command. The binary and
+// the tool share a name except for cargo, which the catalog ships
+// as the `rust` tool — a remedy saying `aes setup cargo` would name
+// a tool that does not exist.
+func (e *Ecosystem) toolchainTool() string {
+	if e.Toolchain == "cargo" {
+		return "rust"
+	}
+	return e.Toolchain
+}
 
 // SetVerboseLog enables command logging for --verbose. It satisfies the
 // CLI's verboseLogger seam so verbosity is set post-resolution and cannot
@@ -187,13 +276,30 @@ func (e *Ecosystem) coordinate(a Action) (string, error) {
 // commands: a go-installed tool that nobody added to PATH installed
 // successfully and is not runnable — a broken setup wearing a success message.
 func (e *Ecosystem) Destination(ctx context.Context) string {
-	e.once.Do(func() {
-		if e.binDir == nil {
-			return
-		}
-		e.cached, e.err = e.binDir(ctx)
-	})
-	return e.cached
+	e.destMu.Lock()
+	defer e.destMu.Unlock()
+	if e.destResolved {
+		return e.destCached
+	}
+	if e.binDir == nil {
+		return ""
+	}
+	dir, err := e.binDir(ctx)
+	if err != nil || dir == "" {
+		// Deliberately not cached. The probe runs before the toolchain
+		// necessarily exists: setup asks for every strategy's destination
+		// up front to build PATH, on a machine where npm may only be
+		// installed minutes later by the same run. Caching that first
+		// empty answer (the sync.Once shape this replaced) made the
+		// empty result permanent for the process, so npm tools installed
+		// later in the run verified as missing whenever npm's prefix was
+		// not already on the system PATH (M8). An empty answer is a fact
+		// about now, not about the run; the next call probes again.
+		return ""
+	}
+	e.destCached = dir
+	e.destResolved = true
+	return dir
 }
 
 // Destiner is implemented by installers that place binaries somewhere AES
@@ -204,10 +310,21 @@ type Destiner interface {
 }
 
 // destinationFor is the shared lookup behind Registry.DestinationFor.
+//
+// An empty directory reports ok=false, the same answer as a strategy with
+// no destination at all: every caller treats "" as "contributes nothing"
+// (setup's retain step checks dest != "", binOnPathForStrategies skips
+// empty dirs, envgen's pathEntries skips !ok and ""), so reporting
+// ("", true) only invited a caller to add an empty PATH entry — which a
+// shell reads as the current directory.
 func destinationFor(ctx context.Context, inst Installer) (string, bool) {
 	d, ok := inst.(Destiner)
 	if !ok {
 		return "", false
 	}
-	return d.Destination(ctx), true
+	dir := d.Destination(ctx)
+	if dir == "" {
+		return "", false
+	}
+	return dir, true
 }

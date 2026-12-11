@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -67,6 +68,12 @@ type toolResult struct {
 	// command can carry --force, without which following the command
 	// reproduces the same failure forever.
 	Drifted bool `json:"-"`
+	// ProbeBroken marks a failure whose version probe ran cleanly
+	// and printed no version: the probe or the manifest is wrong,
+	// and reinstalling produces the same binary answering the same
+	// probe the same way. It never serializes; it exists so the
+	// deferred pass cannot retry it into a loop.
+	ProbeBroken bool `json:"-"`
 }
 
 // smokeCheck records one tool's post-install line. It is confirmation, not a
@@ -133,6 +140,15 @@ type summaryOutput struct {
 	// makes the run not-OK: tools installed into a shell that cannot
 	// find them are not a finished setup, whatever the installs did.
 	EnvError string `json:"env_error,omitempty"`
+	// StateError records a failure to write the state file (a full
+	// disk, an IO error). The run stops installing when it happens —
+	// progress that cannot be recorded is progress the next run
+	// cannot resume from — but it still summarises, still writes
+	// the environment best-effort, and still emits its one JSON
+	// document. Returning the raw error instead exited 1 with no
+	// summary at all (R4), which is the one outcome a --json caller
+	// cannot act on.
+	StateError string `json:"state_error,omitempty"`
 	// Interrupted reports that a signal stopped the run. State holds
 	// everything verified before the signal; the resume command
 	// finishes the rest.
@@ -234,12 +250,31 @@ func runSetup(ctx context.Context, app *App, f *Flags, extra any, args []string)
 	// silently amending the user's PATH from a program whose whole job is
 	// modifying a machine would be the wrong kind of helpful. This is narrower
 	// — the run knows where it just put things, so it looks there.
-	restores := binOnPathFor(app, actions)
-	defer func() {
-		for i := len(restores) - 1; i >= 0; i-- {
-			restores[i]()
+	//
+	// The sweep is not one-shot. A strategy's destination can be
+	// unresolvable at the start of the run and resolvable an hour
+	// later: on a machine with no npm yet, `npm prefix -g` has no
+	// answer until the node tool installs mid-run, and a PATH built
+	// only from the first sweep then cannot see the npm bin
+	// directory the npm tools install into — their post-install
+	// verifies report missing on a custom npm prefix (M8). So the
+	// run re-asks after every install (refreshPaths) and adds any
+	// directory that has since appeared.
+	run := &setupRun{app: app, rc: rc, f: f, pathDirs: map[string]bool{}}
+	for _, a := range actions {
+		seen := false
+		for _, s := range run.strategies {
+			if s == a.Strategy {
+				seen = true
+				break
+			}
 		}
-	}()
+		if !seen {
+			run.strategies = append(run.strategies, a.Strategy)
+		}
+	}
+	run.refreshPaths(ctx)
+	defer run.restorePaths()
 
 	// A selection that resolves to nothing is a failure, not a quiet success.
 	//
@@ -287,7 +322,8 @@ func runSetup(ctx context.Context, app *App, f *Flags, extra any, args []string)
 	// Pre-verify everything once. The results decide the privilege
 	// batch (a tool that already verifies needs no sudo) and are
 	// reused by the install loop, so no tool is probed twice.
-	run := &setupRun{app: app, rc: rc, store: store, f: f, pr: pr}
+	run.store = store
+	run.pr = pr
 	run.pre = preVerify(ctx, app, rc, actions)
 
 	// The privilege batch: every privileged command of the run,
@@ -324,11 +360,11 @@ func runSetup(ctx context.Context, app *App, f *Flags, extra any, args []string)
 			break
 		}
 		pr.Step(i+1, len(actions), "Installing %s", a.Tool)
-		if blockedBy := blockedDependency(rc, a.Tool, results); blockedBy != "" {
+		if dep, message := blockedDependencyDetail(rc, a.Tool, results); dep != "" {
 			res := toolResult{
 				Name:   a.Tool,
 				Status: outcomeSkippedBlocked,
-				Error:  fmt.Sprintf("not run: %s, which it depends on, failed", blockedBy),
+				Error:  message,
 			}
 			reportToolOutcome(pr, res)
 			results = append(results, res)
@@ -341,8 +377,25 @@ func runSetup(ctx context.Context, app *App, f *Flags, extra any, args []string)
 		// installed.
 		res := setupOneTimed(ctx, run, a)
 		results = append(results, res)
+		if res.Status == outcomeInstalled {
+			// The install may have made a strategy's destination
+			// resolvable for the first time (node brings npm's
+			// prefix with it). Re-ask before the next tool's
+			// verify goes looking there.
+			run.refreshPaths(ctx)
+		}
 		if err := run.saveProgress(res); err != nil {
-			return err
+			// The state file could not be written — a full disk or
+			// another IO failure. Installing further tools would
+			// produce progress the next run cannot resume from, so
+			// the install loop stops here, as it does on a signal.
+			// Unlike a signal this is not an interruption: the run
+			// still summarises, still writes the environment
+			// best-effort, and reports the failure in the summary
+			// (state_error, exit 6) instead of returning the raw
+			// error, which exited 1 with no JSON document at all.
+			pr.Warn("stopping: %v", err)
+			break
 		}
 	}
 
@@ -351,8 +404,10 @@ func runSetup(ctx context.Context, app *App, f *Flags, extra any, args []string)
 	// that the rest of the run has had time to change the conditions,
 	// and tools blocked by a dependency that has since succeeded run
 	// for the first time. Everything else keeps its first verdict:
-	// retrying a deterministic failure only reprints it.
-	if !interrupted && !f.DryRun {
+	// retrying a deterministic failure only reprints it. A state
+	// write failure skips the pass for the same reason it stopped
+	// the loop: its results could not be recorded either.
+	if !interrupted && !f.DryRun && run.stateErr == "" {
 		results = run.deferredPass(ctx, actions, results)
 		if ctx.Err() != nil {
 			interrupted = true
@@ -360,6 +415,7 @@ func runSetup(ctx context.Context, app *App, f *Flags, extra any, args []string)
 	}
 
 	sum := summarise(results)
+	sum.StateError = run.stateErr
 	sum.DryRun = f.DryRun
 	sum.CatalogSource = rc.CatalogSource
 	sum.CatalogNote = rc.CatalogNote
@@ -375,7 +431,7 @@ func runSetup(ctx context.Context, app *App, f *Flags, extra any, args []string)
 	// one styled line each. It is confirmation, never a second verdict: a
 	// failure here cannot change a status the install already decided, and
 	// is at most a warning (doctor will surface it as drift next run).
-	if !f.DryRun && !f.NoSmokeTest && !interrupted {
+	if !f.DryRun && !f.NoSmokeTest && !interrupted && sum.StateError == "" {
 		pr.Section("Smoke test")
 		sum.Smoke = runSmoke(ctx, app, rc, pr, results)
 	}
@@ -392,10 +448,17 @@ func runSetup(ctx context.Context, app *App, f *Flags, extra any, args []string)
 
 	// Persist the cache. Progress was already saved after each verified
 	// tool; this final save covers entries recorded without an install
-	// (present tools) and is a no-op when nothing changed.
+	// (present tools) and is a no-op when nothing changed. A failure
+	// here is reported in the summary, not returned raw: the summary
+	// is the one document a --json caller is waiting for, and a full
+	// disk is exactly when it matters most.
 	if !f.DryRun {
 		if _, err := store.SaveIfChanged(); err != nil {
-			return fmt.Errorf("aes: could not write state: %w", err)
+			msg := fmt.Sprintf("aes: could not write state: %v", err)
+			if sum.StateError == "" {
+				sum.StateError = msg
+			}
+			fmt.Fprintln(app.Err, msg)
 		}
 	}
 
@@ -464,12 +527,18 @@ func runSetup(ctx context.Context, app *App, f *Flags, extra any, args []string)
 		}
 	}
 
-	sum.OK = sum.Failed == 0 && !sum.NeedsPrivilege && sum.EnvError == "" && !interrupted &&
+	sum.OK = sum.Failed == 0 && !sum.NeedsPrivilege && sum.EnvError == "" && sum.StateError == "" && !interrupted &&
 		len(resumeNames) == 0
 	code := ExitOK
 	switch {
 	case interrupted:
 		code = app.interruptExitCode()
+	case sum.StateError != "":
+		// A state write failure outranks a privilege step: running
+		// the printed sudo command cannot fix a disk that will not
+		// take the state file, and exit 5 would send the user to
+		// do exactly that.
+		code = ExitVerifyFailed
 	case sum.NeedsPrivilege:
 		code = ExitNeedsPrivilege
 	case !sum.OK:
@@ -480,12 +549,23 @@ func runSetup(ctx context.Context, app *App, f *Flags, extra any, args []string)
 	}
 	if f.JSONFile != "" {
 		if err := writeJSONFile(f.JSONFile, sum); err != nil {
-			return err
+			// The envelope could not be written (the same full
+			// disk, one step later). The human summary goes to
+			// stderr so the run still reports what it did, and
+			// the exit code is 6 rather than the raw error's 1.
+			fmt.Fprintf(app.Err, "aes: could not write the JSON summary file: %v\n", err)
+			printSummaryTo(app.Err, sum)
+			return &setupError{code: ExitVerifyFailed}
 		}
 		printSummary(app, sum)
 	} else if f.JSON {
 		if err := writeJSON(app.Out, sum); err != nil {
-			return err
+			// stdout would not take the document. stderr gets the
+			// human summary instead, so the run's outcome is still
+			// stated somewhere a reader can find it.
+			fmt.Fprintf(app.Err, "aes: could not write the JSON summary: %v\n", err)
+			printSummaryTo(app.Err, sum)
+			return &setupError{code: ExitVerifyFailed}
 		}
 	} else {
 		printSummary(app, sum)
@@ -509,6 +589,40 @@ type setupRun struct {
 	pr       *progress.Printer
 	pre      map[string]verifier.Result
 	batchErr map[string]error
+	// stateErr is the first state write failure of the run, in the
+	// form the summary reports it. The first one is kept: later
+	// failures are the same disk saying the same thing.
+	stateErr string
+	// strategies is every install strategy this run uses, in first
+	// -seen order: the set refreshPaths re-asks for destinations.
+	strategies []string
+	// pathDirs records the directories already put on PATH, so a
+	// refresh adds only what is new; pathRestores undoes them, in
+	// reverse, when the run ends.
+	pathDirs     map[string]bool
+	pathRestores []func()
+}
+
+// refreshPaths re-asks the registry where this run's strategies
+// install and puts any newly resolvable directory on PATH. It runs
+// once before the install loop and again after every install: a
+// destination that did not exist at the start (npm's prefix before
+// node is installed) exists by the time the tools that need it run.
+func (r *setupRun) refreshPaths(ctx context.Context) {
+	for _, dir := range destinationDirs(ctx, r.app, r.strategies) {
+		if dir == "" || r.pathDirs[dir] {
+			continue
+		}
+		r.pathDirs[dir] = true
+		r.pathRestores = append(r.pathRestores, withBinOnPath(dir))
+	}
+}
+
+// restorePaths undoes refreshPaths' PATH changes, newest first.
+func (r *setupRun) restorePaths() {
+	for i := len(r.pathRestores) - 1; i >= 0; i-- {
+		r.pathRestores[i]()
+	}
 }
 
 // saveProgress persists state after a tool verified, so an interrupted
@@ -522,7 +636,11 @@ func (r *setupRun) saveProgress(res toolResult) error {
 		return nil
 	}
 	if _, err := r.store.SaveIfChanged(); err != nil {
-		return fmt.Errorf("aes: could not write state: %w", err)
+		werr := fmt.Errorf("aes: could not write state: %w", err)
+		if r.stateErr == "" {
+			r.stateErr = werr.Error()
+		}
+		return werr
 	}
 	return nil
 }
@@ -530,22 +648,81 @@ func (r *setupRun) saveProgress(res toolResult) error {
 // blockedDependency returns the first dependency of tool that failed
 // (or was itself blocked) in results so far, or "".
 func blockedDependency(rc *runContext, tool string, results []toolResult) string {
+	dep, _ := blockedDependencyDetail(rc, tool, results)
+	return dep
+}
+
+// blockedDependencyDetail is blockedDependency plus the sentence the
+// summary shows for the blocked tool. Naming only the dependency was
+// the R8 defect: six npm tools each reported a dependency problem
+// while the one fact a reader needed — why npm itself failed — sat
+// in a different row of the same table. The message therefore
+// carries the root failure's first line, traced through any
+// dependency that was itself blocked, so the cause is stated once,
+// where it happened, and repeated where it lands.
+func blockedDependencyDetail(rc *runContext, tool string, results []toolResult) (string, string) {
 	t, ok := rc.Catalog.ByName(tool)
 	if !ok {
-		return ""
+		return "", ""
 	}
-	failed := map[string]bool{}
+	byName := make(map[string]toolResult, len(results))
 	for _, r := range results {
-		if r.Status == outcomeFailed || r.Status == outcomeSkippedBlocked {
-			failed[r.Name] = true
-		}
+		byName[r.Name] = r
 	}
 	for _, dep := range t.Dependencies {
-		if failed[dep] {
-			return dep
+		res, seen := byName[dep]
+		if !seen || (res.Status != outcomeFailed && res.Status != outcomeSkippedBlocked) {
+			continue
+		}
+		rootName, reason := rootFailure(rc, dep, byName, map[string]bool{})
+		if rootName == dep {
+			return dep, fmt.Sprintf("not run: %s, which it depends on, failed: %s", dep, reason)
+		}
+		return dep, fmt.Sprintf("not run: %s, which it depends on, was blocked because %s failed: %s", dep, rootName, reason)
+	}
+	return "", ""
+}
+
+// rootFailure traces a failed-or-blocked tool back to the tool that
+// actually failed and returns its name with a one-line reason. A
+// blocked tool's own error already repeats the root cause, but
+// tracing the graph keeps the reason the original failure's words
+// rather than a copy of a copy, and it stays correct if the blocked
+// message's wording changes.
+func rootFailure(rc *runContext, name string, byName map[string]toolResult, visited map[string]bool) (string, string) {
+	res, ok := byName[name]
+	if !ok || visited[name] {
+		return name, "failed"
+	}
+	visited[name] = true
+	if res.Status == outcomeFailed {
+		return name, failureReason(res)
+	}
+	if t, ok := rc.Catalog.ByName(name); ok {
+		for _, dep := range t.Dependencies {
+			depRes, seen := byName[dep]
+			if seen && (depRes.Status == outcomeFailed || depRes.Status == outcomeSkippedBlocked) {
+				return rootFailure(rc, dep, byName, visited)
+			}
 		}
 	}
-	return ""
+	// Blocked, but no failed dependency is on record (the dependency
+	// list changed under the run): the tool's own message is the
+	// best evidence left.
+	return name, failureReason(res)
+}
+
+// failureReason is the first line of a failure's error, shortened to
+// the length a summary row can carry. A failure with no recorded
+// error still owes the reader a reason-shaped sentence.
+func failureReason(res toolResult) string {
+	if reason := firstLine(res.Error); reason != "" {
+		return reason
+	}
+	if res.NeedsPrivilege {
+		return "needs a privileged step"
+	}
+	return "failed without a recorded reason"
 }
 
 // deferredPass retries transient failures once and runs tools whose
@@ -568,7 +745,7 @@ func (r *setupRun) deferredPass(ctx context.Context, actions []resolver.Action, 
 		retry := false
 		switch res.Status {
 		case outcomeFailed:
-			retry = !res.NeedsPrivilege && !res.Drifted &&
+			retry = !res.NeedsPrivilege && !res.Drifted && !res.ProbeBroken &&
 				(installer.IsTransient(errors.New(res.Error)) || isNetworkError(res.Error))
 		case outcomeSkippedBlocked:
 			retry = blockedDependency(r.rc, a.Tool, results) == ""
@@ -581,7 +758,15 @@ func (r *setupRun) deferredPass(ctx context.Context, actions []resolver.Action, 
 		// exactly what the first attempt may have changed.
 		delete(r.pre, a.Tool)
 		results[i] = setupOneTimed(ctx, r, a)
-		_ = r.saveProgress(results[i])
+		if results[i].Status == outcomeInstalled {
+			r.refreshPaths(ctx)
+		}
+		if err := r.saveProgress(results[i]); err != nil {
+			// The retry verified but its progress cannot be
+			// recorded; further retries would meet the same
+			// disk. The failure is in r.stateErr for the summary.
+			break
+		}
 	}
 	return results
 }
@@ -812,6 +997,38 @@ func setupOneInner(ctx context.Context, run *setupRun, a resolver.Action, onStar
 			recordInstalled(store, tool, target, current.Version)
 		}
 		return res
+	}
+
+	// A version probe that ran cleanly — exit 0, no probe error —
+	// and printed no version is a broken probe or a broken
+	// manifest, not a broken install (M9). The binary is present
+	// and runs; what is wrong is the question aes asked it.
+	// Reinstalling the same binary makes it answer the same probe
+	// the same way, so the old path — install, verify unknown,
+	// fail, reinstall next run — never converged and never
+	// recorded state.
+	//
+	// The refusal is scoped to binaries AES is responsible for:
+	// one under $AES_HOME/bin, or one state records. A same-named
+	// host binary aes never installed may be a different program
+	// entirely, and installing over it is the ordinary first
+	// install. A probe that errored (a timeout, an exec refusal)
+	// also keeps the old behaviour: it says nothing reliable
+	// about the probe's wording. --force overrides, for the user
+	// who has fixed the manifest and wants the reinstall anyway.
+	if current.Status == verifier.StatusUnknown && !current.ProbeFailed &&
+		current.ProbeError == "" && current.Version == "" && current.Path != "" && !f.Force {
+		_, inState := store.Get(a.Tool)
+		if inState || pathUnderAESBin(app.Home, current.Path) {
+			probe := ""
+			if tool.Verify != nil && tool.Verify.Version != nil {
+				probe = tool.Verify.Version.Command
+			}
+			res.Status = outcomeFailed
+			res.ProbeBroken = true
+			res.Error = fmt.Sprintf("binary present at %s but its version probe (%s) exited 0 without printing a version; the probe or the manifest is wrong and reinstalling cannot fix it", current.Path, probe)
+			return res
+		}
 	}
 
 	// Stale and drifted both mean the action is needed, but --force governs
@@ -1062,6 +1279,25 @@ func setupOneInner(ctx context.Context, run *setupRun, a resolver.Action, onStar
 	}
 	recordInstalled(store, tool, target, after.Version)
 	return res
+}
+
+// pathUnderAESBin reports whether p is a binary inside
+// $AES_HOME/bin — a binary AES installed, as opposed to a same-named
+// host binary. Both sides are symlink-resolved before the Rel
+// comparison, so a bin directory reached through a symlinked home
+// still matches; the verifier makes the same comparison for its
+// shadowing walk, and the two must agree about what "AES's binary"
+// means.
+func pathUnderAESBin(home, p string) bool {
+	binDir := filepath.Join(home, "bin")
+	if resolved, err := filepath.EvalSymlinks(binDir); err == nil {
+		binDir = resolved
+	}
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		p = resolved
+	}
+	rel, err := filepath.Rel(binDir, p)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 // recordInstalled writes the entry for a tool that is present and verified.
@@ -1368,13 +1604,20 @@ func summarise(results []toolResult) summaryOutput {
 // printSummary states plainly what happened. It never implies more success
 // than occurred, and it prints the exact command when a human has to act.
 func printSummary(app *App, sum summaryOutput) {
+	printSummaryTo(app.Out, sum)
+}
+
+// printSummaryTo is printSummary for a chosen stream. The JSON write
+// failures route here with stderr: stdout would not take the document,
+// and the summary is still owed to whoever is reading.
+func printSummaryTo(w io.Writer, sum summaryOutput) {
 	if sum.DryRun {
-		fmt.Fprintln(app.Out, "dry run — nothing was installed and nothing was changed")
+		fmt.Fprintln(w, "dry run — nothing was installed and nothing was changed")
 	} else {
 		// Elapsed goes in the counts line rather than its own footer: a slow
 		// run is a number a reader looks for first, and one line saying
 		// everything beats two lines half-saying it.
-		fmt.Fprintf(app.Out, "installed %d · already present %d · skipped %d · failed %d  (%s)\n",
+		fmt.Fprintf(w, "installed %d · already present %d · skipped %d · failed %d  (%s)\n",
 			sum.Installed, sum.Present, sum.Skipped, sum.Failed, formatDuration(time.Duration(sum.ElapsedMs)*time.Millisecond))
 	}
 
@@ -1395,31 +1638,44 @@ func printSummary(app *App, sum summaryOutput) {
 		}
 		cells = append(cells, []string{r.Name, string(r.Status), formatDuration(time.Duration(r.DurationMs) * time.Millisecond), detail})
 	}
-	_ = table(app.Out, []string{"TOOL", "STATUS", "TIME", "DETAIL"}, cells)
+	_ = table(w, []string{"TOOL", "STATUS", "TIME", "DETAIL"}, cells)
+
+	if sum.StateError != "" {
+		fmt.Fprintf(w, "\nstate: %s\n", sum.StateError)
+	}
+	if sum.EnvError != "" {
+		fmt.Fprintf(w, "\nenvironment: %s\n", sum.EnvError)
+	}
 
 	if sum.EnvPath != "" {
-		fmt.Fprintf(app.Out, "\nenvironment: %s\n", sum.EnvPath)
-		fmt.Fprintf(app.Out, "activate it with:  . %s\n", sum.EnvPath)
+		fmt.Fprintf(w, "\nenvironment: %s\n", sum.EnvPath)
+		fmt.Fprintf(w, "activate it with:  . %s\n", sum.EnvPath)
 	}
 
 	if sum.SudoNoCache {
-		fmt.Fprintf(app.Out, "\nnote: %s\n", sudoNoCacheWarning)
+		fmt.Fprintf(w, "\nnote: %s\n", sudoNoCacheWarning)
 	}
 
 	// A manual step is printed before the run exits, because exit 5 means
 	// the user has to do something and the whole point is telling them what.
 	for _, r := range sum.Results {
 		if r.NeedsPrivilege && r.Command != "" {
-			fmt.Fprintf(app.Out, "\n%s needs a privileged step. Run this yourself:\n\n    %s\n", r.Name, r.Command)
+			fmt.Fprintf(w, "\n%s needs a privileged step. Run this yourself:\n\n    %s\n", r.Name, r.Command)
 		}
 	}
 
 	if sum.Failed > 0 {
-		fmt.Fprintf(app.Out, "\n%d tool(s) did not verify. Run 'aes doctor' for detail.\n", sum.Failed)
-		printFailureReport(app, sum)
+		fmt.Fprintf(w, "\n%d tool(s) did not verify. Run 'aes doctor' for detail.\n", sum.Failed)
+	}
+	// The resume command is printed whenever the run left tools
+	// unfinished, not only when one failed: a run stopped by a state
+	// write failure has unfinished tools and no failures, and the
+	// command that finishes them is the point of the report.
+	if sum.Failed > 0 || sum.ResumeCommand != "" {
+		printFailureReport(w, sum)
 	}
 	if sum.LogPath != "" {
-		fmt.Fprintf(app.Out, "\nfull run log: %s\n", sum.LogPath)
+		fmt.Fprintf(w, "\nfull run log: %s\n", sum.LogPath)
 	}
 }
 
@@ -1428,12 +1684,12 @@ func printSummary(app *App, sum summaryOutput) {
 // the summary printed, and the resume command's --only names come from the
 // failed set alone — never widened, so the hint cannot install something the
 // run did not resolve.
-func printFailureReport(app *App, sum summaryOutput) {
+func printFailureReport(w io.Writer, sum summaryOutput) {
 	for _, b := range failureBuckets(sum.Results) {
-		fmt.Fprintf(app.Out, "\n  %s (%d): %s\n", b.Name, len(b.Tools), strings.Join(b.Tools, ", "))
+		fmt.Fprintf(w, "\n  %s (%d): %s\n", b.Name, len(b.Tools), strings.Join(b.Tools, ", "))
 	}
 	if sum.ResumeCommand != "" {
-		fmt.Fprintf(app.Out, "\nto resume only what failed (re-verifies everything, reinstalls just these):\n\n    %s\n", sum.ResumeCommand)
+		fmt.Fprintf(w, "\nto resume only what failed (re-verifies everything, reinstalls just these):\n\n    %s\n", sum.ResumeCommand)
 	}
 }
 
@@ -1475,69 +1731,70 @@ func withBinOnPath(dir string) func() {
 	}
 }
 
-// binOnPathFor prepends every destination this run's strategies install into,
-// and returns the restore functions.
+// destinationDirs is every directory the named strategies install
+// into, $AES_HOME/bin first, deduplicated, as the registry reports
+// them right now. It is the one computation behind both the
+// one-shot PATH sweep (binOnPathForStrategies, for verify/doctor)
+// and setup's mid-run refresh (refreshPaths): two computations of
+// "where does this strategy put its binaries" is the shape this
+// project has paid for four times.
 //
-// The directories come from the registry — the same DestinationFor call
-// envgen makes when it writes env.sh — so "where does this strategy put its
-// binaries" has one answer in the codebase rather than a second, hand-written
-// one here.
+// $AES_HOME/bin is unconditional: it is the directory the release
+// strategy owns, and a run that installs nothing from that strategy
+// still verifies tools that live there. A caller with no registry
+// is a test double, not a reason to stop looking where aes
+// installs, so the AES bin directory is returned even then.
 //
-// It is not only $AES_HOME/bin, and the difference is the whole point: a
-// `go install` tool lands in $GOBIN or $GOPATH/bin, cargo in ~/.cargo/bin,
-// and neither is on PATH before env.sh is sourced. Prepending only
-// $AES_HOME/bin made a successful go install report "installed but
-// verification says missing" whenever HOME was not the developer's.
-//
-// A directory is skipped when the registry reports it cannot be resolved
-// (npm without a reachable npm, say). An empty string on PATH is worse than a
-// missing one: it means the current directory to some shells, so a tool
-// "found" there is whatever the user happens to be standing in.
-func binOnPathFor(app *App, actions []resolver.Action) []func() {
-	strategies := make([]string, 0, len(actions))
-	for _, a := range actions {
-		strategies = append(strategies, a.Strategy)
-	}
-	return binOnPathForStrategies(app, strategies)
-}
-
-// binOnPathForStrategies is binOnPathFor for callers that know the strategies
-// but not a resolved action list — `aes verify` has no actions, because it
-// installs nothing, and it still has to find what a previous run installed.
-//
-// The two callers exist because the same defect had two halves. `aes setup`
-// could not see a go-install tool for the length of its own run, and `aes
-// verify` — a separate process, verifying what that run left behind — could
-// not see it either. Fixing one and not the other moves the failure one step
-// later rather than away, which is what the darwin proof showed on its second
-// run: install passed, and verification of the same tool still reported
-// missing.
-func binOnPathForStrategies(app *App, strategies []string) []func() {
-	if app.Registry == nil {
-		// Still expose the AES bin directory: it needs no registry to name,
-		// and a caller with no registry is a test double, not a reason for
-		// verify to stop looking where aes installs.
-		return []func(){withBinOnPath(filepath.Join(app.Home, "bin"))}
-	}
+// A directory is skipped when the registry reports it cannot be
+// resolved (npm without a reachable npm, say). An empty string on
+// PATH is worse than a missing one: it means the current directory
+// to some shells, so a tool "found" there is whatever the user
+// happens to be standing in.
+func destinationDirs(ctx context.Context, app *App, strategies []string) []string {
 	seen := map[string]bool{}
-	var out []func()
+	var out []string
 	add := func(dir string) {
 		if dir == "" || seen[dir] {
 			return
 		}
 		seen[dir] = true
-		out = append(out, withBinOnPath(dir))
+		out = append(out, dir)
 	}
-	// $AES_HOME/bin first, unconditionally: it is the directory the release
-	// strategy owns, and a run that installs nothing from that strategy still
-	// verifies tools that live there.
 	add(filepath.Join(app.Home, "bin"))
+	if app.Registry == nil {
+		return out
+	}
 	for _, strategy := range strategies {
-		dir, ok := app.Registry.DestinationFor(context.Background(), strategy)
+		dir, ok := app.Registry.DestinationFor(ctx, strategy)
 		if !ok {
 			continue
 		}
 		add(dir)
+	}
+	return out
+}
+
+// binOnPathForStrategies prepends every destination the named
+// strategies install into, and returns the restore functions. It
+// serves the callers that know the strategies but not a resolved
+// action list — `aes verify` has no actions, because it installs
+// nothing, and it still has to find what a previous run installed.
+//
+// Setup and verify both need this because the same defect had two
+// halves. `aes setup` could not see a go-install tool for the
+// length of its own run, and `aes verify` — a separate process,
+// verifying what that run left behind — could not see it either.
+// Fixing one and not the other moves the failure one step later
+// rather than away, which is what the darwin proof showed on its
+// second run: install passed, and verification of the same tool
+// still reported missing.
+//
+// Setup itself sweeps through refreshPaths instead, which re-asks
+// mid-run; the directories come from destinationDirs either way.
+func binOnPathForStrategies(app *App, strategies []string) []func() {
+	var out []func()
+	for _, dir := range destinationDirs(context.Background(), app, strategies) {
+		out = append(out, withBinOnPath(dir))
 	}
 	return out
 }

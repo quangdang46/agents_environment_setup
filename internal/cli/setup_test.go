@@ -55,6 +55,10 @@ type setupHarness struct {
 	// aes's side. Keyed by tool name so a spec's choice cannot leak into
 	// another tool in the same catalog.
 	noBinaryTools map[string]bool
+	// installHook, when set, runs inside install before the binary is
+	// written: the seam for a test that needs the machine to change
+	// mid-install (a state file that becomes unwritable, say).
+	installHook func(tool string)
 }
 
 // toolSpec describes one catalog entry.
@@ -136,6 +140,9 @@ func newSetupHarness(t *testing.T, specs ...toolSpec) *setupHarness {
 				"    links:\n      " + s.provides + ": " + s.linkTarget + "\n" +
 				"  linux:\n    strategy: go\n    go_package: example.com/" + s.name + "@v1.0.0\n" +
 				"    links:\n      " + s.provides + ": " + s.linkTarget + "\n"
+		} else if s.strategyName == manifest.StrategyNPM {
+			content += "install:\n  darwin:\n    strategy: npm\n    npm_package: " + s.name + "@1.0.0\n" +
+				"  linux:\n    strategy: npm\n    npm_package: " + s.name + "@1.0.0\n"
 		} else {
 			content += "install:\n  darwin:\n    strategy: go\n    go_package: example.com/" + s.name + "@v1.0.0\n" +
 				"  linux:\n    strategy: go\n    go_package: example.com/" + s.name + "@v1.0.0\n"
@@ -221,8 +228,20 @@ func (h *setupHarness) install(ctx context.Context, a installer.Action) error {
 	if installErr != nil {
 		return installErr
 	}
+	if h.installHook != nil {
+		h.installHook(a.Tool)
+	}
 	// A real executable, so the post-install Verify genuinely passes.
-	bin := filepath.Join(h.binDir, a.Tool)
+	// The filename is the action's Name — the manifest's own spelling
+	// of the binary (installNameOf) — not the tool name: a fixture
+	// whose provides differs from its name (a tool called npm whose
+	// binary must not collide with the host's) installs under the
+	// name verify will look for, exactly as a real installer does.
+	binName := a.Name
+	if binName == "" {
+		binName = a.Tool
+	}
+	bin := filepath.Join(h.binDir, binName)
 	h.mu.Lock()
 	broken := h.breakInstall
 	h.breakInstall = false
@@ -1030,5 +1049,368 @@ func TestSetupDryRunCreatesNoLinks(t *testing.T) {
 	}
 	if _, err := os.Lstat(filepath.Join(h.home, "bin", "apptool")); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("--dry-run created a link (err = %v)", err)
+	}
+}
+
+// R8 (#55): a blocked tool's message names the root cause, not just
+// the dependency. On the clean-machine run npm failed and six npm
+// tools each said "declare npm as a dependency" — npm WAS declared;
+// the sentence blamed the manifest for an apt failure. The blocked
+// message now carries the failed dependency's own first error line,
+// traced through a dependency that was itself blocked.
+func TestSetupBlockedMessageNamesTheRootCause(t *testing.T) {
+	// provides names binaries no host carries: a tool literally
+	// named npm would verify as present against the host's real npm
+	// and never reach its installer.
+	h := newSetupHarness(t,
+		toolSpec{name: "npm", category: "utility", provides: "aes-test-npm-bin"},
+		toolSpec{name: "claude", category: "utility", provides: "aes-test-claude-bin", deps: []string{"npm"}},
+		toolSpec{name: "wrapper", category: "utility", provides: "aes-test-wrapper-bin", deps: []string{"claude"}},
+	)
+	h.app.Registry.Register(manifest.StrategyGo, installerFunc{
+		dest: h.binDir,
+		fn: func(ctx context.Context, a installer.Action) error {
+			if a.Tool == "npm" {
+				return errors.New("apt-get install npm exploded: mirror unreachable xyz\nsecond line detail")
+			}
+			return h.install(ctx, a)
+		},
+	})
+	code, sum := h.run(t, "--only", "wrapper")
+	if code != ExitVerifyFailed {
+		t.Fatalf("exit = %d, want 6\n%s", code, h.stderr.String())
+	}
+	if sum == nil {
+		t.Fatal("no summary")
+	}
+	byName := map[string]toolResult{}
+	for _, r := range sum.Results {
+		byName[r.Name] = r
+	}
+	claude := byName["claude"]
+	if claude.Status != outcomeSkippedBlocked {
+		t.Fatalf("claude status = %s, want skipped-blocked", claude.Status)
+	}
+	if !strings.Contains(claude.Error, "npm") || !strings.Contains(claude.Error, "mirror unreachable xyz") {
+		t.Errorf("claude error = %q, want it to name npm and npm's root cause", claude.Error)
+	}
+	if strings.Contains(claude.Error, "declare") {
+		t.Errorf("claude error = %q, must not blame the manifest (npm was declared)", claude.Error)
+	}
+	if strings.Contains(claude.Error, "second line") {
+		t.Errorf("claude error = %q, want only the first line of the root cause", claude.Error)
+	}
+	// The transitive case traces past the blocked dependency to the
+	// tool that actually failed.
+	wrapper := byName["wrapper"]
+	if wrapper.Status != outcomeSkippedBlocked {
+		t.Fatalf("wrapper status = %s, want skipped-blocked", wrapper.Status)
+	}
+	if !strings.Contains(wrapper.Error, "npm") || !strings.Contains(wrapper.Error, "mirror unreachable xyz") {
+		t.Errorf("wrapper error = %q, want the root cause traced through claude to npm", wrapper.Error)
+	}
+	for _, c := range h.invocations() {
+		if c == "claude" || c == "wrapper" {
+			t.Errorf("blocked tool %s was installed", c)
+		}
+	}
+}
+
+// R4 (#56): a state write failure mid-run (the full-disk case) must
+// still produce the run's one JSON document, with state_error set
+// and exit 6. The old path returned the raw save error: exit 1 and
+// no summary at all, on exactly the run a caller most needs to read.
+// The install loop stops at the failure — progress that cannot be
+// recorded is progress the next run cannot resume from — and the
+// resume command names the tools never reached.
+func TestSetupStateWriteFailureStillEmitsOneJSONDocument(t *testing.T) {
+	h := newSetupHarness(t,
+		toolSpec{name: "first", category: "utility", provides: "aes-test-first-bin"},
+		toolSpec{name: "second", category: "utility", provides: "aes-test-second-bin"},
+	)
+	// The state file becomes a directory during the first install:
+	// openState already succeeded, and SaveIfChanged now fails for
+	// real (the atomic rename cannot land on a directory) — the
+	// same shape as a disk that fills mid-run.
+	h.installHook = func(tool string) {
+		if tool == "first" {
+			if err := os.MkdirAll(filepath.Join(h.home, "state.json"), 0o755); err != nil {
+				t.Errorf("mkdir state.json: %v", err)
+			}
+		}
+	}
+	code, sum := h.run(t, "--only", "first", "--only", "second")
+	if code != ExitVerifyFailed {
+		t.Fatalf("exit = %d, want 6 (not the raw error's 1)\nstdout:\n%s\nstderr:\n%s", code, h.stdout.String(), h.stderr.String())
+	}
+	if sum == nil {
+		t.Fatalf("stdout is not one JSON document:\n%s", h.stdout.String())
+	}
+	// Exactly one document: a second decode must hit EOF.
+	dec := json.NewDecoder(strings.NewReader(h.stdout.String()))
+	var first summaryOutput
+	if err := dec.Decode(&first); err != nil {
+		t.Fatalf("decode summary: %v", err)
+	}
+	var extra any
+	if err := dec.Decode(&extra); err == nil {
+		t.Errorf("stdout holds a second JSON document: %v", extra)
+	}
+	if sum.OK {
+		t.Error("ok = true, want false when the state could not be written")
+	}
+	if sum.StateError == "" {
+		t.Error("state_error is empty, want the state write failure recorded")
+	}
+	if calls := h.invocations(); len(calls) != 1 || calls[0] != "first" {
+		t.Errorf("installer calls = %v, want [first] (the loop stops at the state failure)", calls)
+	}
+	if !strings.Contains(sum.ResumeCommand, "second") {
+		t.Errorf("resume command = %q, want it to name the tool never reached", sum.ResumeCommand)
+	}
+}
+
+// The same IO failure one step later: the JSON envelope itself
+// cannot be written. The human summary goes to stderr and the exit
+// code is 6, not the raw error's 1.
+func TestSetupJSONFileWriteFailureReportsOnStderr(t *testing.T) {
+	h := newSetupHarness(t, toolSpec{name: "gadget", category: "utility", provides: "aes-test-gadget-bin"})
+	// The JSON file path is an existing directory: the atomic rename
+	// cannot land on it.
+	jsonPath := filepath.Join(t.TempDir(), "summary.json")
+	if err := os.MkdirAll(jsonPath, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	h.stdout.Reset()
+	h.stderr.Reset()
+	t.Setenv("PATH", h.binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	code := h.app.Run([]string{"setup", "--json-file", jsonPath, "--only", "gadget"})
+	if code != ExitVerifyFailed {
+		t.Fatalf("exit = %d, want 6\nstderr:\n%s", code, h.stderr.String())
+	}
+	if !strings.Contains(h.stderr.String(), "installed 1") {
+		t.Errorf("stderr does not carry the human summary:\n%s", h.stderr.String())
+	}
+}
+
+// failWriter refuses every write, the stdout a full disk leaves
+// behind.
+type failWriter struct{}
+
+func (failWriter) Write([]byte) (int, error) { return 0, errors.New("no space left on device") }
+
+// stdout itself refuses the JSON document: stderr gets the human
+// summary and the exit code is 6.
+func TestSetupJSONWriteFailureReportsOnStderr(t *testing.T) {
+	h := newSetupHarness(t, toolSpec{name: "gadget", category: "utility", provides: "aes-test-gadget-bin"})
+	h.app.Out = failWriter{}
+	h.stderr.Reset()
+	t.Setenv("PATH", h.binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	code := h.app.Run([]string{"setup", "--json", "--only", "gadget"})
+	if code != ExitVerifyFailed {
+		t.Fatalf("exit = %d, want 6\nstderr:\n%s", code, h.stderr.String())
+	}
+	if !strings.Contains(h.stderr.String(), "installed 1") {
+		t.Errorf("stderr does not carry the human summary:\n%s", h.stderr.String())
+	}
+}
+
+// dynamicDestInstaller is installerFunc with a destination that can
+// change between calls: the npm destination before npm exists is
+// the empty string, and after node installs it is a real directory.
+type dynamicDestInstaller struct {
+	fn   func(ctx context.Context, a installer.Action) error
+	dest func() string
+}
+
+func (d dynamicDestInstaller) Install(ctx context.Context, a installer.Action) error {
+	return d.fn(ctx, a)
+}
+func (d dynamicDestInstaller) Destination(context.Context) string { return d.dest() }
+
+// M8: the npm destination is unresolvable at the start of the run
+// (no npm on the machine yet) and becomes resolvable when the node
+// tool installs mid-run. Setup must re-ask and put the npm bin
+// directory on PATH, or the npm tool's post-install verify reports
+// missing for a binary that is exactly where npm put it — the
+// custom-prefix machine's failure.
+func TestSetupRefreshesPathWhenADestinationAppearsMidRun(t *testing.T) {
+	h := newSetupHarness(t,
+		toolSpec{name: "node", category: "utility", provides: "aes-test-node-bin"},
+		toolSpec{name: "claude", category: "utility", provides: "aes-test-claude-bin", strategyName: manifest.StrategyNPM, deps: []string{"node"}},
+	)
+	npmDir := filepath.Join(t.TempDir(), "npm-global", "bin")
+	if err := os.MkdirAll(npmDir, 0o755); err != nil {
+		t.Fatalf("mkdir npm dir: %v", err)
+	}
+	nodeInstalled := false
+	destCalls := 0
+	h.installHook = func(tool string) {
+		if tool == "node" {
+			nodeInstalled = true
+		}
+	}
+	h.app.Registry.Register(manifest.StrategyNPM, dynamicDestInstaller{
+		dest: func() string {
+			destCalls++
+			if !nodeInstalled {
+				return ""
+			}
+			return npmDir
+		},
+		fn: func(ctx context.Context, a installer.Action) error {
+			h.mu.Lock()
+			h.calls = append(h.calls, a.Tool)
+			h.mu.Unlock()
+			return os.WriteFile(filepath.Join(npmDir, a.Name), []byte("#!/bin/sh\necho "+a.Tool+" 9.9.9\n"), 0o755)
+		},
+	})
+	// npmDir is deliberately NOT on PATH: only the mid-run refresh
+	// can put it there. h.run prepends binDir (the go destination),
+	// which is where node lands.
+	code, sum := h.run(t, "--only", "claude")
+	if code != ExitOK {
+		t.Fatalf("exit = %d, want 0\nstdout:\n%s\nstderr:\n%s", code, h.stdout.String(), h.stderr.String())
+	}
+	if sum == nil {
+		t.Fatal("no summary")
+	}
+	byName := map[string]toolResult{}
+	for _, r := range sum.Results {
+		byName[r.Name] = r
+	}
+	if byName["node"].Status != outcomeInstalled {
+		t.Errorf("node status = %s, want installed", byName["node"].Status)
+	}
+	if byName["claude"].Status != outcomeInstalled {
+		t.Errorf("claude status = %s (%s), want installed: its binary is in the npm dir the refresh must add to PATH", byName["claude"].Status, byName["claude"].Error)
+	}
+	if destCalls < 2 {
+		t.Errorf("npm destination asked %d time(s), want it re-asked after node installed", destCalls)
+	}
+}
+
+// M9: a binary AES installed whose version probe exits 0 printing
+// no version is a broken probe/manifest, not a broken install.
+// Setup must say so and stop — the old path reinstalled it on every
+// run, verified unknown, failed, and never recorded state, forever.
+// --force is the user's override after fixing the manifest.
+func TestSetupProbeBrokenAESBinaryDoesNotReinstall(t *testing.T) {
+	h := newSetupHarness(t, toolSpec{name: "gadget", category: "utility", provides: "aes-test-gadget-bin", minVersion: "1.0"})
+	aesBin := filepath.Join(h.home, "bin", "aes-test-gadget-bin")
+	if err := os.MkdirAll(filepath.Dir(aesBin), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	// Prints no digits at all: the probe runs cleanly (exit 0) and
+	// yields no version.
+	if err := os.WriteFile(aesBin, []byte("#!/bin/sh\necho hello from gadget\n"), 0o755); err != nil {
+		t.Fatalf("write binary: %v", err)
+	}
+
+	code, sum := h.run(t, "--only", "gadget")
+	if code != ExitVerifyFailed {
+		t.Fatalf("exit = %d, want 6\n%s", code, h.stderr.String())
+	}
+	if sum == nil || len(sum.Results) != 1 {
+		t.Fatalf("summary = %+v, want one result", sum)
+	}
+	res := sum.Results[0]
+	if res.Status != outcomeFailed {
+		t.Errorf("status = %s, want failed", res.Status)
+	}
+	if !strings.Contains(res.Error, aesBin) || !strings.Contains(res.Error, "aes-test-gadget-bin --version") {
+		t.Errorf("error = %q, want it to name the binary path and the probe command", res.Error)
+	}
+	if !strings.Contains(res.Error, "reinstalling cannot fix it") {
+		t.Errorf("error = %q, want it to say reinstalling cannot fix it", res.Error)
+	}
+	if calls := h.invocations(); len(calls) != 0 {
+		t.Errorf("installer calls = %v, want none", calls)
+	}
+	if entries := h.stateEntries(t); entries["gadget"].Strategy != "" {
+		t.Errorf("state recorded gadget (%+v); a probe-broken tool writes no state", entries["gadget"])
+	}
+
+	// A second run reaches the same verdict without installing:
+	// no loop.
+	if code, _ := h.run(t, "--only", "gadget"); code != ExitVerifyFailed {
+		t.Fatalf("second run exit = %d, want 6", code)
+	}
+	if calls := h.invocations(); len(calls) != 0 {
+		t.Errorf("installer calls after second run = %v, want none", calls)
+	}
+
+	// --force is the override: the installer runs.
+	h.run(t, "--only", "gadget", "--force")
+	if calls := h.invocations(); len(calls) != 1 || calls[0] != "gadget" {
+		t.Errorf("installer calls after --force = %v, want [gadget]", calls)
+	}
+}
+
+// The same unreadable probe on a binary AES never installed — not
+// under $AES_HOME/bin, not in state — is an ordinary first install:
+// the host binary may be a different program entirely.
+func TestSetupProbeBrokenHostBinaryStillInstalls(t *testing.T) {
+	h := newSetupHarness(t, toolSpec{name: "gadget", category: "utility", provides: "aes-test-gadget-bin", minVersion: "1.0"})
+	if err := os.WriteFile(filepath.Join(h.binDir, "aes-test-gadget-bin"), []byte("#!/bin/sh\necho hello from gadget\n"), 0o755); err != nil {
+		t.Fatalf("write binary: %v", err)
+	}
+	code, sum := h.run(t, "--only", "gadget")
+	if code != ExitOK {
+		t.Fatalf("exit = %d, want 0\nstdout:\n%s\nstderr:\n%s", code, h.stdout.String(), h.stderr.String())
+	}
+	if sum == nil || len(sum.Results) != 1 || sum.Results[0].Status != outcomeInstalled {
+		t.Errorf("summary = %+v, want gadget installed over the host binary", sum)
+	}
+	if calls := h.invocations(); len(calls) != 1 {
+		t.Errorf("installer calls = %v, want [gadget]", calls)
+	}
+}
+
+// A host binary state records is AES's responsibility even outside
+// $AES_HOME/bin: the probe-broken refusal applies.
+func TestSetupProbeBrokenStateRecordedBinaryDoesNotReinstall(t *testing.T) {
+	h := newSetupHarness(t, toolSpec{name: "gadget", category: "utility", provides: "aes-test-gadget-bin", minVersion: "1.0"})
+	if err := os.WriteFile(filepath.Join(h.binDir, "aes-test-gadget-bin"), []byte("#!/bin/sh\necho hello from gadget\n"), 0o755); err != nil {
+		t.Fatalf("write binary: %v", err)
+	}
+	if err := os.MkdirAll(h.home, 0o755); err != nil {
+		t.Fatalf("mkdir home: %v", err)
+	}
+	store, err := state.Open(filepath.Join(h.home, "state.json"))
+	if err != nil {
+		t.Fatalf("open state: %v", err)
+	}
+	store.Set("gadget", state.Installed{Strategy: manifest.StrategyGo, Version: "1.2.3"})
+	if err := store.Save(); err != nil {
+		t.Fatalf("save state: %v", err)
+	}
+	code, sum := h.run(t, "--only", "gadget")
+	if code != ExitVerifyFailed {
+		t.Fatalf("exit = %d, want 6\n%s", code, h.stderr.String())
+	}
+	if sum == nil || len(sum.Results) != 1 || !strings.Contains(sum.Results[0].Error, "reinstalling cannot fix it") {
+		t.Errorf("summary = %+v, want the probe-broken refusal", sum)
+	}
+	if calls := h.invocations(); len(calls) != 0 {
+		t.Errorf("installer calls = %v, want none", calls)
+	}
+}
+
+// A probe that FAILS (non-zero exit) is not the probe-broken case:
+// it says the binary is broken, and reinstalling is the repair.
+// The old behaviour stands.
+func TestSetupProbeFailedAESBinaryStillReinstalls(t *testing.T) {
+	h := newSetupHarness(t, toolSpec{name: "gadget", category: "utility", provides: "aes-test-gadget-bin", minVersion: "1.0"})
+	aesBin := filepath.Join(h.home, "bin", "aes-test-gadget-bin")
+	if err := os.MkdirAll(filepath.Dir(aesBin), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(aesBin, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatalf("write binary: %v", err)
+	}
+	h.run(t, "--only", "gadget")
+	if calls := h.invocations(); len(calls) != 1 || calls[0] != "gadget" {
+		t.Errorf("installer calls = %v, want [gadget]: a failed probe is a broken binary, and reinstall is its repair", calls)
 	}
 }

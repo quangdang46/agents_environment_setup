@@ -303,3 +303,61 @@ func TestDryRunPlanListsCoordinates(t *testing.T) {
 		}
 	}
 }
+
+// R2 (#58): two runs starting inside the same second must each get
+// a run log. The old name carried whole seconds only, so the
+// second run's O_EXCL create collided and that run had no log.
+func TestOpenRunLogTwiceInTheSameSecond(t *testing.T) {
+	home := t.TempDir()
+	app := &App{Home: home, Err: &strings.Builder{}}
+	f := &Flags{}
+
+	var path1, path2 string
+	restore1, ok1 := openRunLog(app, f, &path1)
+	if !ok1 || path1 == "" {
+		t.Fatalf("first openRunLog: ok=%v path=%q", ok1, path1)
+	}
+	restore1()
+	restore2, ok2 := openRunLog(app, f, &path2)
+	if !ok2 || path2 == "" {
+		t.Fatalf("second openRunLog: ok=%v path=%q", ok2, path2)
+	}
+	restore2()
+
+	if path1 == path2 {
+		t.Errorf("both runs got the same log path %q", path1)
+	}
+	for _, p := range []string{path1, path2} {
+		if _, err := os.Stat(p); err != nil {
+			t.Errorf("log %s does not exist: %v", p, err)
+		}
+	}
+}
+
+// The collision retry itself, with a name that is taken on purpose:
+// the helper must land on the -1 suffix rather than failing.
+func TestCreateRunLogFileRetriesPastATakenName(t *testing.T) {
+	dir := t.TempDir()
+	name := "setup-20261211T182744.000000000Z-1234.log"
+	if err := os.WriteFile(filepath.Join(dir, name), []byte("taken"), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	file, full, err := createRunLogFile(dir, name)
+	if err != nil {
+		t.Fatalf("createRunLogFile: %v", err)
+	}
+	defer file.Close()
+	want := filepath.Join(dir, "setup-20261211T182744.000000000Z-1234-1.log")
+	if full != want {
+		t.Errorf("created %s, want %s", full, want)
+	}
+	if _, err := os.Stat(want); err != nil {
+		t.Errorf("retried log does not exist: %v", err)
+	}
+	// The taken file is untouched: O_EXCL means the retry never
+	// truncates another run's log.
+	data, err := os.ReadFile(filepath.Join(dir, name))
+	if err != nil || string(data) != "taken" {
+		t.Errorf("taken log = %q, %v; want it untouched", data, err)
+	}
+}

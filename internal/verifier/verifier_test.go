@@ -279,14 +279,20 @@ func TestVerifyVersionComparison(t *testing.T) {
 		{"newer is never stale", "echo 14.1.1", "14.0", StatusOK},
 		{"dotted equality is not inequality", "echo 14.1", "14.1.0", StatusOK},
 		{"just under", "echo 14.0.9", "14.1", StatusStale},
-		{"no min means presence only", "echo 1.0.0", "", StatusOK},
-		// A declared minimum that could not be read is unknown. It is not OK
-		// (that claims the minimum was met) and not Stale (that claims it was
-		// missed, and would make aes reinstall a working tool forever).
+		{"no min, probe prints a version: OK", "echo 1.0.0", "", StatusOK},
+		// A declared probe that produces no version is unknown, with or
+		// without a floor. It is not OK (that claims a verification nobody
+		// performed — the R7 shape recorded such a tool "installed" with
+		// version "") and not Stale (that claims it was missed, and would
+		// make aes reinstall a working tool forever). Only a tool with no
+		// version command declared at all is presence-only; see
+		// TestPresenceOnlyToolVerifiesOK.
 		{"unparseable version with a min is unknown", "echo unknown", "2.0.0", StatusUnknown},
 		{"failing version command with a min is unknown", "exit 1", "2.0.0", StatusUnknown},
-		{"unparseable version with no min is still OK", "echo unknown", "", StatusOK},
-		{"failing version command with no min is still OK", "exit 1", "", StatusOK},
+		{"unparseable version with no min is unknown", "echo unknown", "", StatusUnknown},
+		{"failing version command with no min is unknown", "exit 1", "", StatusUnknown},
+		{"empty probe output with no min is unknown", "true", "", StatusUnknown},
+		{"empty probe output with a min is unknown", "true", "2.0.0", StatusUnknown},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tool := &manifest.Tool{
@@ -447,6 +453,110 @@ func TestStatusIsExhaustiveAndDistinct(t *testing.T) {
 	}
 	if len(seen) != 3 {
 		t.Errorf("expected 3 distinct statuses, got %d", len(seen))
+	}
+}
+
+// A version printed to stderr is a version. The java shape — version on
+// stderr, exit 0 — read as unknown forever when only stdout was parsed
+// (M9): the tool worked, setup reported unknown, and every run reinstalled
+// it. Stdout still wins when both streams carry digits, so a warning on
+// stderr cannot outvote the version on stdout.
+func TestVerifyReadsVersionFromStderr(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		command string
+		min     string
+		want    Status
+		version string
+	}{
+		{"version on stderr, above floor", "echo 2.3.4 >&2", "2.0.0", StatusOK, "2.3.4"},
+		{"version on stderr, below floor", "echo 1.0.0 >&2", "2.0.0", StatusStale, "1.0.0"},
+		{"version on stderr, no floor", "echo tool 2.3.4 >&2", "", StatusOK, "2.3.4"},
+		{"stdout wins over stderr", "echo 1.2.3; echo 9.9.9 >&2", "", StatusOK, "1.2.3"},
+		{"garbage on stderr, nothing on stdout", "echo not-a-version >&2", "", StatusUnknown, ""},
+		{"garbage on stderr with a floor", "echo not-a-version >&2", "2.0.0", StatusUnknown, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tool := &manifest.Tool{
+				Name:   "probe",
+				Verify: &manifest.Verify{Command: "sh", Version: &manifest.VersionCheck{Command: tc.command, Min: manifest.Floor{Default: tc.min}}},
+			}
+			got := Verify(tool)
+			if got.Status != tc.want {
+				t.Errorf("Status = %q, want %q", got.Status, tc.want)
+			}
+			if got.Version != tc.version {
+				t.Errorf("Version = %q, want %q", got.Version, tc.version)
+			}
+			if got.ProbeFailed {
+				t.Errorf("ProbeFailed = true for a probe that exited 0; unreadable is not broken")
+			}
+		})
+	}
+}
+
+// The R7 contract, pinned from both sides. A tool that declares a version
+// probe and whose probe fails or prints nothing is Unknown even with no
+// floor — setup must not record it installed on that evidence. A tool that
+// declares NO version command (srps: sysmoni has no version flag, measured
+// 2026-12-11 against the v1.4.2 asset — `--version` prints a flag error and
+// falls through to a JSON sample whose only digits are a timestamp) is
+// presence-only by declaration, and presence is then the whole claim: OK
+// with Version "" is the honest verdict, not a missing proof.
+func TestProbeDeclaredButUnreadableIsUnknownWithoutFloor(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		command   string
+		wantProbe bool
+	}{
+		{"probe exits 1", "exit 1", true},
+		{"probe prints nothing", "true", false},
+		{"probe prints garbage", "echo unknown", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tool := &manifest.Tool{
+				Name:   "probe",
+				Verify: &manifest.Verify{Command: "sh", Version: &manifest.VersionCheck{Command: tc.command}},
+			}
+			got := Verify(tool)
+			if got.Status != StatusUnknown {
+				t.Errorf("Status = %q, want unknown — a declared probe that proved nothing must not verify OK", got.Status)
+			}
+			if got.Version != "" {
+				t.Errorf("Version = %q, want empty", got.Version)
+			}
+			if got.ProbeFailed != tc.wantProbe {
+				t.Errorf("ProbeFailed = %v, want %v", got.ProbeFailed, tc.wantProbe)
+			}
+		})
+	}
+}
+
+func TestPresenceOnlyToolVerifiesOK(t *testing.T) {
+	// No version command declared: the srps shape. Presence is the claim.
+	tool := &manifest.Tool{
+		Name:   "srps-like",
+		Verify: &manifest.Verify{Command: "sh"},
+	}
+	got := Verify(tool)
+	if got.Status != StatusOK {
+		t.Errorf("Status = %q, want ok — a presence-only tool that is present has met its whole claim", got.Status)
+	}
+	if got.Version != "" {
+		t.Errorf("Version = %q, want empty: no probe was declared, so no version was read", got.Version)
+	}
+	if got.ProbeFailed {
+		t.Errorf("ProbeFailed = true; no probe ran")
+	}
+
+	// A Version block with an empty command is the same declaration: no
+	// probe. It must not be treated as a probe that printed nothing.
+	emptyCmd := &manifest.Tool{
+		Name:   "srps-like",
+		Verify: &manifest.Verify{Command: "sh", Version: &manifest.VersionCheck{}},
+	}
+	if got := Verify(emptyCmd); got.Status != StatusOK || got.Version != "" {
+		t.Errorf("empty version command: Status = %q Version = %q, want ok/\"\"", got.Status, got.Version)
 	}
 }
 
