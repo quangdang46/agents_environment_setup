@@ -124,9 +124,13 @@ func (a *App) resolve(f *Flags) (*runContext, error) {
 	if src.Note != "" {
 		fmt.Fprintf(a.Err, "aes: note: %s\n", src.Note)
 	}
-	host, err := platform.Current()
-	if err != nil {
-		return nil, err
+	host := a.Host
+	if host == nil {
+		var err error
+		host, err = platform.Current()
+		if err != nil {
+			return nil, err
+		}
 	}
 	return &runContext{
 		App: a, Flags: f, Catalog: cat, Host: host,

@@ -4,6 +4,14 @@ name: ci
 # only covers releases, so a green main meant nothing had been checked —
 # while an unformatted test file, two go vet failures, and a build break all
 # reached main this session. This workflow is the answer to that.
+#
+# Two limits worth knowing before trusting a green run:
+#  - Pull requests created with the built-in GITHUB_TOKEN do not trigger
+#    pull_request workflows (GitHub's anti-recursion rule). The catalog
+#    bot prefers the AES_GH_TOKEN secret for exactly this reason; without
+#    that secret its PRs get no checks at all.
+#  - These jobs only gate merges once branch protection requires them.
+#    Until then a red run is information, not a barrier.
 
 on:
   push:
@@ -154,3 +162,144 @@ jobs:
           fi
           tool_count=$(python3 -c 'import json; print(len(json.load(open("/tmp/aes-list.json"))["tools"]))')
           echo "binary is self-contained: $tool_count tools"
+
+  # The Python half of the repo: catalog_updater's bump guards and
+  # audit_catalog's gate logic. Fast and network-free (the registry and
+  # gh calls are mocked), so it runs on every PR, not only catalog ones.
+  scripts:
+    name: python script tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Unit tests
+        run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
+
+  # The catalog gate (issue #16). Both catalog breakages of 2026-12-04 —
+  # six dead github-release coordinates and wrangler 4.x outrunning the
+  # catalog's Node — landed through bot PRs that nothing checked against
+  # upstream reality. This job is that check:
+  #
+  #  - structural validity of the whole catalog (go tests), always;
+  #  - every github-release coordinate of the tools the PR touched,
+  #    re-read from GitHub at the pinned tag (audit_catalog.py);
+  #  - every in-scope npm pin's engines.node against the node tool's
+  #    linux floor — widened to ALL npm pins when the PR moves the
+  #    floor itself, because that change can break tools it never
+  #    touched.
+  #
+  # Scope is deliberate: a full audit is ~155 API calls, and a gate that
+  # is slow gets bypassed. Pushes to main and PRs that change the audit
+  # scripts themselves run the full audit — post-merge safety net, and
+  # a changed checker must prove it still measures the real catalog.
+  # Exit 1 (measured, wrong) and exit 2 (could not measure) both fail
+  # the step: nothing was proven either way.
+  catalog-gate:
+    name: catalog gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Work out what the catalog change touches
+        id: scope
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -eu
+          if [ "$EVENT" = "pull_request" ]; then
+            base="$PR_BASE"
+          else
+            base="$PUSH_BEFORE"
+          fi
+          # An all-zero or unreachable base (first push, force-push)
+          # cannot scope anything: audit everything.
+          if [ -z "$base" ] || ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+            {
+              echo "catalog_changed=true"
+              echo "full=true"
+              echo "tools="
+              echo "node_changed=true"
+            } >> "$GITHUB_OUTPUT"
+            echo "no usable base ($base); running the full audit"
+            exit 0
+          fi
+          changed=$(git diff --name-only "$base...HEAD")
+          echo "changed files:"
+          echo "$changed"
+          tools=$(printf '%s\n' "$changed" \
+            | grep -E '^tools/[^/]+/[^/]+/tool\.yaml$' \
+            | sed 's|^tools/||; s|/tool\.yaml$||' \
+            | sort -u | paste -sd, - || true)
+          catalog_changed=false
+          if printf '%s\n' "$changed" | grep -qE '^(tools/|scripts/(catalog_updater|audit_catalog|test_catalog_updater|test_audit_catalog)\.py$|\.github/workflows/ci\.yml$)'; then
+            catalog_changed=true
+          fi
+          scripts_changed=false
+          if printf '%s\n' "$changed" | grep -qE '^scripts/(catalog_updater|audit_catalog|test_catalog_updater|test_audit_catalog)\.py$'; then
+            scripts_changed=true
+          fi
+          node_changed=false
+          case ",$tools," in
+            *,runtime/node,*) node_changed=true ;;
+          esac
+          full=false
+          if [ "$EVENT" != "pull_request" ] || [ "$scripts_changed" = "true" ] || [ -z "$tools" ]; then
+            full=true
+          fi
+          {
+            echo "catalog_changed=$catalog_changed"
+            echo "full=$full"
+            echo "tools=$tools"
+            echo "node_changed=$node_changed"
+          } >> "$GITHUB_OUTPUT"
+          echo "scope: catalog_changed=$catalog_changed full=$full node_changed=$node_changed tools=$tools"
+
+      - name: Nothing catalog-shaped changed
+        if: steps.scope.outputs.catalog_changed != 'true'
+        run: echo "no tools/** or catalog script changes; gate not applicable"
+
+      - uses: actions/setup-go@v5
+        if: steps.scope.outputs.catalog_changed == 'true'
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - uses: actions/setup-python@v5
+        if: steps.scope.outputs.catalog_changed == 'true'
+        with:
+          python-version: "3.12"
+
+      - name: Catalog structure (whole catalog, always)
+        if: steps.scope.outputs.catalog_changed == 'true'
+        run: go test ./internal/catalog/ ./internal/manifest/ ./internal/contract/
+
+      - name: Audit coordinates and npm engines
+        if: steps.scope.outputs.catalog_changed == 'true'
+        env:
+          # gh reads GH_TOKEN; the built-in token suffices for public
+          # release reads and raises the API rate limit above the
+          # unauthenticated 60/hour a full audit would exhaust.
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TOOLS: ${{ steps.scope.outputs.tools }}
+          FULL: ${{ steps.scope.outputs.full }}
+          NODE_CHANGED: ${{ steps.scope.outputs.node_changed }}
+        run: |
+          set -eu
+          if [ "$FULL" = "true" ]; then
+            echo "full audit: every coordinate, every npm pin"
+            python3 scripts/audit_catalog.py --engines
+          elif [ "$NODE_CHANGED" = "true" ]; then
+            echo "node floor moved: scoped coordinates, engines over all npm pins"
+            python3 scripts/audit_catalog.py --only "$TOOLS" --engines-all
+          else
+            echo "scoped audit for: $TOOLS"
+            python3 scripts/audit_catalog.py --only "$TOOLS" --engines
+          fi

@@ -297,6 +297,13 @@ type App struct {
 
 	// Home is AES_HOME, conventionally ~/.aes.
 	Home string
+	// Host is the machine this run operates on. Nil means detect the
+	// real host. It is a field so tests can construct the host
+	// literally: a test that asserts apt behaviour against whatever
+	// machine runs the suite passes on Linux CI and fails on macOS CI,
+	// where the same fixtures resolve to brew targets and no
+	// privileged batch ever forms.
+	Host *platform.Host
 	// CatalogRoot is where tool.yaml files live. When set it wins over every
 	// catalog source — it is the test seam and the explicit override.
 	CatalogRoot string

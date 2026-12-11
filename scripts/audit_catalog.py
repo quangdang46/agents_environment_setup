@@ -27,9 +27,23 @@ session.
 Usage:
     python3 scripts/audit_catalog.py            # report, exit 1 on any mismatch
     python3 scripts/audit_catalog.py --quiet    # summary only
+    python3 scripts/audit_catalog.py --only lazygit,git/hex
+                                                # scope to named tools
+    python3 scripts/audit_catalog.py --engines  # also check npm engines
+    python3 scripts/audit_catalog.py --only wrangler --engines-all
+                                                # engines over every npm pin
 
-Requires `gh` on PATH and authenticated. Exits 1 when any coordinate is wrong,
-so it is usable as a gate and not only as a thing to read.
+The scoped forms exist for the CI gate: a catalog PR proves the tools it
+touched, at the pins it declares, without paying for the whole catalog —
+and a PR that moves the `node` tool's floor re-proves every npm pin
+against the new floor (--engines-all), because that is the change that
+can break tools it did not touch.
+
+Requires `gh` on PATH and authenticated (or GH_TOKEN/GITHUB_TOKEN set).
+Exits 1 when any coordinate is wrong, 2 when the audit could not measure
+(API failure, unreadable node floor), so it is usable as a gate and not
+only as a thing to read. Both nonzero exits must block a merge: exit 2
+means nothing was proven.
 """
 
 import json
@@ -38,6 +52,15 @@ import re
 import shutil
 import subprocess
 import sys
+import urllib.error
+
+# The engines arithmetic lives in catalog_updater.py, where the bump
+# guard uses it. Importing it here keeps one computation of "the lowest
+# Node this range admits" and "the catalog's node floor" — two copies
+# would drift, and the drift would be silent exactly when the gate
+# matters.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import catalog_updater as _updater  # noqa: E402
 
 
 class AuditApiError(Exception):
@@ -75,13 +98,39 @@ def scalar(block, key):
     return m.group(1) if m else None
 
 
-def coordinates():
+def wanted(tool_id, only):
+    """True when tool_id ("category/name") passes the --only filter.
+
+    Entries may be bare names ("lazygit") or full ids ("git/lazygit");
+    the CI gate derives ids from changed paths, a human types names.
+    """
+    if not only:
+        return True
+    return tool_id in only or tool_id.rsplit("/", 1)[-1] in only
+
+
+def any_tool_matched(only):
+    """True when any --only entry names a tool directory that exists."""
+    for category in sorted(os.listdir(ROOT)):
+        catdir = os.path.join(ROOT, category)
+        if not os.path.isdir(catdir):
+            continue
+        for name in sorted(os.listdir(catdir)):
+            if wanted(f"{category}/{name}", only) and os.path.exists(
+                    os.path.join(catdir, name, "tool.yaml")):
+                return True
+    return False
+
+
+def coordinates(only=None):
     """Every (tool, os, arch, repo, tag, asset, sha) the catalog declares."""
     for category in sorted(os.listdir(ROOT)):
         catdir = os.path.join(ROOT, category)
         if not os.path.isdir(catdir):
             continue
         for name in sorted(os.listdir(catdir)):
+            if not wanted(f"{category}/{name}", only):
+                continue
             path = os.path.join(catdir, name, "tool.yaml")
             if not os.path.exists(path):
                 continue
@@ -109,7 +158,7 @@ def coordinates():
                            assets[arch], shas[arch])
 
 
-def unpinned():
+def unpinned(only=None):
     """github-release targets with no release_tag, which cannot be pinned."""
     found = []
     for category in sorted(os.listdir(ROOT)):
@@ -117,6 +166,8 @@ def unpinned():
         if not os.path.isdir(catdir):
             continue
         for name in sorted(os.listdir(catdir)):
+            if not wanted(f"{category}/{name}", only):
+                continue
             path = os.path.join(catdir, name, "tool.yaml")
             if not os.path.exists(path):
                 continue
@@ -125,6 +176,86 @@ def unpinned():
                 continue
             found.append(f"{category}/{name}")
     return found
+
+
+def npm_pins(only=None):
+    """Every (tool, os, package, version) an npm target pins.
+
+    version is None when the coordinate carries no @version: an unpinned
+    npm install resolves to whatever the registry serves that day, which
+    is the same unauditable shape as a github-release target with no
+    release_tag, and the gate reports it the same way.
+    """
+    for category in sorted(os.listdir(ROOT)):
+        catdir = os.path.join(ROOT, category)
+        if not os.path.isdir(catdir):
+            continue
+        for name in sorted(os.listdir(catdir)):
+            tool_id = f"{category}/{name}"
+            if not wanted(tool_id, only):
+                continue
+            path = os.path.join(catdir, name, "tool.yaml")
+            if not os.path.exists(path):
+                continue
+            text = open(path).read()
+            if "strategy: npm" not in text:
+                continue
+            for m in PLATFORM_BLOCK.finditer(text):
+                os_name, block = m.group(1), m.group(2)
+                if scalar(block, "strategy") != "npm":
+                    continue
+                coord = scalar(block, "npm_package")
+                if not coord:
+                    continue
+                coord = coord.strip("\"'")
+                # Scoped names keep their @scope/ prefix; the version is
+                # after the LAST @ (catalog_updater.latest_npm splits
+                # the same way).
+                if coord.startswith("@"):
+                    pkg, sep, version = coord.rpartition("@")
+                    if not sep or not version:
+                        pkg, version = coord, None
+                elif "@" in coord:
+                    pkg, version = coord.split("@", 1)
+                    version = version or None
+                else:
+                    pkg, version = coord, None
+                yield (tool_id, os_name, pkg, version)
+
+
+def engines_violations(pins):
+    """[(tool, os, pkg, version, engines, need, floor)] above the floor.
+
+    The check the wrangler 4.x bump needed: a pin whose engines.node
+    lower bound sits above the Node the catalog installs verifies
+    cleanly and dies at startup. Raises AuditApiError when the floor
+    cannot be read or the registry cannot answer — a gate that cannot
+    measure must say so (exit 2), never report a clean catalog.
+    """
+    floor = _updater.node_floor_linux()
+    if floor is None:
+        raise AuditApiError(
+            "cannot read the node tool's linux floor from "
+            "tools/runtime/node/tool.yaml; the engines check measured "
+            "nothing")
+    bad = []
+    seen = {}
+    for tool_id, os_name, pkg, version in pins:
+        if version is None:
+            continue  # reported as unpinned by the caller
+        key = (pkg, version)
+        if key not in seen:
+            try:
+                seen[key] = _updater.npm_engines_node(pkg, version)
+            except (urllib.error.URLError, ValueError) as e:
+                raise AuditApiError(
+                    f"npm registry lookup for {pkg}@{version} failed: {e}"
+                ) from e
+        engines = seen[key]
+        need = _updater.engines_floor(engines)
+        if need > floor:
+            bad.append((tool_id, os_name, pkg, version, engines, need, floor))
+    return bad
 
 
 def gh_ready():
@@ -175,14 +306,40 @@ def release_assets(repo, tag, cache):
     return {a["name"]: a.get("digest", "") for a in rel.get("assets", [])}
 
 
+def parse_only(argv):
+    """The --only tool filter as a set, or None for the whole catalog."""
+    for i, arg in enumerate(argv):
+        if arg == "--only" and i + 1 < len(argv):
+            return {t.strip() for t in argv[i + 1].split(",") if t.strip()}
+        if arg.startswith("--only="):
+            return {t.strip() for t in arg[7:].split(",") if t.strip()}
+    return None
+
+
 def main():
     quiet = "--quiet" in sys.argv
-    not_ready = gh_ready()
-    if not_ready:
-        print(f"audit aborted: {not_ready}", file=sys.stderr)
-        return 2
+    only = parse_only(sys.argv)
+    engines_all = "--engines-all" in sys.argv
+    check_engines = engines_all or "--engines" in sys.argv
+
     cache = {}
-    rows = list(coordinates())
+    rows = list(coordinates(only))
+    pins = list(npm_pins(None if engines_all else only)) if check_engines else []
+    loose = unpinned(only)
+
+    if only and not any_tool_matched(only):
+        # A gate scoped to tools that do not exist proves nothing and
+        # must not read as a pass: the usual cause is a typo in the
+        # workflow's changed-tool derivation.
+        print(f"audit aborted: --only {sorted(only)} matched no catalog tool",
+              file=sys.stderr)
+        return 2
+
+    if rows:
+        not_ready = gh_ready()
+        if not_ready:
+            print(f"audit aborted: {not_ready}", file=sys.stderr)
+            return 2
     bad = 0
 
     for tool, os_name, arch, repo, tag, asset, declared in rows:
@@ -211,15 +368,40 @@ def main():
                 print(f"               upstream {actual}")
             bad += 1
 
-    loose = unpinned()
     if loose and not quiet:
         print(f"\nUNPINNED      {len(loose)} github-release target(s) with no "
               f"release_tag, which cannot be audited:")
         for t in loose:
             print(f"               {t}")
 
+    engines_bad = 0
+    npm_loose = [p for p in pins if p[3] is None]
+    if check_engines:
+        try:
+            violations = engines_violations(pins)
+        except AuditApiError as e:
+            print(f"API-ERROR     {e}", file=sys.stderr)
+            print("audit aborted: the engines check measured nothing; "
+                  "fix the failure and re-run", file=sys.stderr)
+            return 2
+        for tool_id, os_name, pkg, version, engines, need, floor in violations:
+            engines_bad += 1
+            if not quiet:
+                print(f"ENGINES-BAD   {tool_id:34s} {os_name}  {pkg}@{version} "
+                      f"engines.node {engines!r} needs Node "
+                      f"{'.'.join(map(str, need))}+, above catalog node "
+                      f"floor {'.'.join(map(str, floor))}")
+        if npm_loose and not quiet:
+            print(f"\nUNPINNED-NPM  {len(npm_loose)} npm target(s) with no "
+                  f"@version pin, which cannot be audited:")
+            for tool_id, os_name, pkg, _ in npm_loose:
+                print(f"               {tool_id} {os_name} {pkg}")
+
     print(f"coordinates: {len(rows)}  mismatches: {bad}  unpinned: {len(loose)}")
-    return 1 if bad else 0
+    if check_engines:
+        print(f"npm pins: {len(pins)}  engines violations: {engines_bad}  "
+              f"unpinned: {len(npm_loose)}")
+    return 1 if (bad or engines_bad or npm_loose) else 0
 
 
 if __name__ == "__main__":

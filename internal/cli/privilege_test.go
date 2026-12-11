@@ -15,6 +15,7 @@ import (
 	"github.com/quangdang46/agents_environment_setup/internal/exec"
 	"github.com/quangdang46/agents_environment_setup/internal/installer"
 	"github.com/quangdang46/agents_environment_setup/internal/manifest"
+	"github.com/quangdang46/agents_environment_setup/internal/platform"
 )
 
 // aptHarness is a setup harness whose tools install through apt, with a
@@ -112,10 +113,16 @@ func newAptHarness(t *testing.T, tools ...string) *aptHarness {
 		},
 	}
 	h.app = &App{
-		In:          strings.NewReader(""),
-		Out:         h.stdout,
-		Err:         h.stderr,
-		Home:        h.home,
+		In:   strings.NewReader(""),
+		Out:  h.stdout,
+		Err:  h.stderr,
+		Home: h.home,
+		// The host is constructed, not detected: these tests assert apt
+		// behaviour, and on a darwin runner the detected host resolves
+		// the same fixtures to brew targets, no privileged batch forms,
+		// and every assertion about sudo fails for a reason that has
+		// nothing to do with the code under test.
+		Host:        &platform.Host{OS: platform.OSLinux, Arch: platform.ArchAMD64, Manager: platform.ManagerApt},
 		CatalogRoot: catRoot,
 		IsTTY:       func() bool { return true },
 	}
