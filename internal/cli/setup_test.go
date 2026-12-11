@@ -88,6 +88,12 @@ type toolSpec struct {
 	linkTarget string
 	// deps names tools this one depends on, emitted as `dependencies:`.
 	deps []string
+	// companion, when set, declares a second provides entry with its
+	// own version probe (companionMin is its floor, "" for none). The
+	// recording installer does not write it; tests place companion
+	// binaries themselves, like the shadowing fixtures do.
+	companion    string
+	companionMin string
 }
 
 func newSetupHarness(t *testing.T, specs ...toolSpec) *setupHarness {
@@ -124,8 +130,16 @@ func newSetupHarness(t *testing.T, specs ...toolSpec) *setupHarness {
 				"\n  version:\n    command: " + s.provides +
 				" --version\n    min: \"" + s.minVersion + "\"\n"
 		}
+		provides := "provides: [" + s.provides + "]\n"
+		if s.companion != "" {
+			provides = "provides:\n  - " + s.provides + "\n  - name: " + s.companion +
+				"\n    version:\n      command: " + s.companion + " --version\n"
+			if s.companionMin != "" {
+				provides += "      min: \"" + s.companionMin + "\"\n"
+			}
+		}
 		content := "name: " + s.name + "\ndescription: fixture " + s.name + "\ncategory: " + s.category +
-			"\nprovides: [" + s.provides + "]\n" + verify
+			"\n" + provides + verify
 		if len(s.deps) > 0 {
 			content += "dependencies: [" + strings.Join(s.deps, ", ") + "]\n"
 		}

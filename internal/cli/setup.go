@@ -1018,9 +1018,7 @@ func setupOneInner(ctx context.Context, run *setupRun, a resolver.Action, onStar
 		// shell that has not sourced env.sh. The run converges — the tool
 		// aes is responsible for works — and the warning is what stops the
 		// convergence from reading as "nothing is wrong anywhere".
-		if current.ShadowedBy != "" {
-			res.Warning = append(res.Warning, shadowWarning(tool.Name, current.ShadowedBy, current.ShadowedProbeError, current.Path, current.Version))
-		}
+		res.Warning = append(res.Warning, resultWarnings(tool.Name, current)...)
 		// A tool that verifies is recorded even if state forgot it, so the
 		// cache converges toward the truth.
 		if !f.DryRun {
@@ -1046,17 +1044,19 @@ func setupOneInner(ctx context.Context, run *setupRun, a resolver.Action, onStar
 	// also keeps the old behaviour: it says nothing reliable
 	// about the probe's wording. --force overrides, for the user
 	// who has fixed the manifest and wants the reinstall anyway.
-	if current.Status == verifier.StatusUnknown && !current.ProbeFailed &&
-		current.ProbeError == "" && current.Version == "" && current.Path != "" && !f.Force {
+	if current.Status == verifier.StatusUnknown && !current.ProbeFailed && !f.Force {
 		_, inState := store.Get(a.Tool)
-		if inState || pathUnderAESBin(app.Home, current.Path) {
-			probe := ""
-			if tool.Verify != nil && tool.Verify.Version != nil {
-				probe = tool.Verify.Version.Command
-			}
+		responsible := func(path string) bool {
+			return inState || pathUnderAESBin(app.Home, path)
+		}
+		if name, path, probe, ok := probeBrokenBinary(tool, current, responsible); ok {
 			res.Status = outcomeFailed
 			res.ProbeBroken = true
-			res.Error = fmt.Sprintf("binary present at %s but its version probe (%s) exited 0 without printing a version; the probe or the manifest is wrong and reinstalling cannot fix it", current.Path, probe)
+			if name == "" {
+				res.Error = fmt.Sprintf("binary present at %s but its version probe (%s) exited 0 without printing a version; the probe or the manifest is wrong and reinstalling cannot fix it", path, probe)
+			} else {
+				res.Error = fmt.Sprintf("companion binary %s present at %s but its version probe (%s) exited 0 without printing a version; the probe or the manifest is wrong and reinstalling cannot fix it", name, path, probe)
+			}
 			return res
 		}
 	}
@@ -1203,6 +1203,13 @@ func setupOneInner(ctx context.Context, run *setupRun, a resolver.Action, onStar
 		// reverting a working install over a slow probe is how a repair turns
 		// into damage — which is the failure this whole mechanism exists to
 		// prevent, arriving by the opposite route.
+		// Which binary does not run decides the wording: when the
+		// primary answered and a companion's probe failed, "the
+		// installed binary" would send the reader to the wrong file.
+		brokenDesc := "the installed binary"
+		if c, ok := brokenCompanion(after); ok {
+			brokenDesc = fmt.Sprintf("companion %s", c.Name)
+		}
 		if prevPath != "" {
 			if after.ProbeFailed {
 				if restored, rerr := installer.Restore(prevPath); rerr != nil {
@@ -1211,19 +1218,19 @@ func setupOneInner(ctx context.Context, run *setupRun, a resolver.Action, onStar
 					// implying a rollback that did not happen. A failure that
 					// claims a restore sends the next reader looking for a
 					// backup that was never written.
-					res.Error = "the installed binary does not run, and the previous one could not be restored"
+					res.Error = brokenDesc + " does not run, and the previous one could not be restored"
 				} else if restored {
-					res.Error = "the installed binary does not run; the previous one has been restored"
+					res.Error = brokenDesc + " does not run; the previous one has been restored"
 					// Deliberately not "working": the predecessor may well be a
 					// stale build, since that is the state in which an ecosystem
 					// install overwrites a file at all. Calling it working
 					// would be a claim nobody checked.
 					res.Warning = append(res.Warning,
-						"the installed binary does not run, so the previous one was put back "+
+						brokenDesc+" does not run, so the previous one was put back "+
 							"(it may be older than what was just installed); reinstall once the cause is fixed")
 				} else {
 					res.Warning = append(res.Warning,
-						"the installed binary does not run and there was no previous one to restore")
+						brokenDesc+" does not run and there was no previous one to restore")
 				}
 			} else {
 				// OK, stale, or unknown-but-running: the new binary is not
@@ -1247,6 +1254,13 @@ func setupOneInner(ctx context.Context, run *setupRun, a resolver.Action, onStar
 			// `aes doctor` will keep reporting it until the environment
 			// changes.
 			switch {
+			case brokenDesc != "the installed binary":
+				// The primary answered; a companion did not. Name it and
+				// its probe failure — "verification says unknown" would
+				// leave the reader probing the wrong binary.
+				c, _ := brokenCompanion(after)
+				res.Error = fmt.Sprintf("installed but companion %s does not run (%s at %s)",
+					c.Name, probeErrorSummary(c.ProbeError), c.Path)
 			case after.ProbeError != "" && after.Path != "":
 				// The refusal is the environment's, and it has two shapes
 				// worth naming, because they have different fixes.
@@ -1290,7 +1304,12 @@ func setupOneInner(ctx context.Context, run *setupRun, a resolver.Action, onStar
 					"installed to %s but it could not be run (%s) — the binary is present, so %s",
 					after.Path, after.ProbeError, hint)
 			default:
-				res.Error = fmt.Sprintf("installed but verification says %s", after.Status)
+				if c, ok := staleCompanion(after); ok && after.Status == verifier.StatusStale {
+					res.Error = fmt.Sprintf("installed but companion %s is below its declared minimum (%s at %s)",
+						c.Name, c.Version, c.Path)
+				} else {
+					res.Error = fmt.Sprintf("installed but verification says %s", after.Status)
+				}
 			}
 		}
 		return res
@@ -1305,15 +1324,77 @@ func setupOneInner(ctx context.Context, run *setupRun, a resolver.Action, onStar
 	// 7: state, only now.
 	res.Status = outcomeInstalled
 	res.Version = after.Version
-	if after.ShadowedBy != "" {
-		// The install verified against the binary aes just placed, and a
-		// same-named impostor still owns the name earlier on PATH. Naming it
-		// here is the difference between a converged run and a user who
-		// opens a fresh shell, runs the impostor, and concludes setup lied.
-		res.Warning = append(res.Warning, shadowWarning(tool.Name, after.ShadowedBy, after.ShadowedProbeError, after.Path, after.Version))
-	}
+	// The install verified against the binaries aes just placed, and a
+	// same-named impostor may still own a name earlier on PATH. Naming
+	// it here is the difference between a converged run and a user who
+	// opens a fresh shell, runs the impostor, and concludes setup lied.
+	res.Warning = append(res.Warning, resultWarnings(tool.Name, after)...)
 	recordInstalled(store, tool, target, after.Version)
 	return res
+}
+
+// probeBrokenBinary finds the binary whose clean probe printed no
+// version — the M9 shape — among the primary and the companions. It
+// returns the companion's name ("" for the primary), the binary's
+// path, and the probe command that proved nothing.
+//
+// The shape is per binary: exit 0, no probe error, no version read.
+// A companion in that shape blocks convergence exactly as a primary
+// does, and reinstalling the same companion answers the same probe
+// the same way, so setup must refuse the loop for it too. The
+// responsibility scoping matches the primary's: only a binary AES is
+// responsible for (state-recorded tool, or under $AES_HOME/bin)
+// counts; a host binary aes never installed may be a different
+// program, and installing over it is the ordinary first install.
+func probeBrokenBinary(tool *manifest.Tool, res verifier.Result, responsible func(path string) bool) (name, path, probe string, ok bool) {
+	if res.ProbeError == "" && res.Version == "" && res.Path != "" && responsible(res.Path) {
+		if tool.Verify != nil && tool.Verify.Version != nil {
+			probe = tool.Verify.Version.Command
+		}
+		return "", res.Path, probe, true
+	}
+	for _, c := range res.Companions {
+		if c.Status != verifier.StatusUnknown || c.ProbeFailed || c.ProbeError != "" || c.Version != "" || c.Path == "" {
+			continue
+		}
+		if !responsible(c.Path) {
+			continue
+		}
+		for _, p := range tool.Provides {
+			if p.Name == c.Name && p.Version != nil {
+				probe = p.Version.Command
+			}
+		}
+		return c.Name, c.Path, probe, true
+	}
+	return "", "", "", false
+}
+
+// brokenCompanion returns the first companion whose probe failed while
+// the primary's probe did not error — the case where the companion,
+// not the primary, is the binary that does not run, and failure
+// messages must name it rather than "the installed binary".
+func brokenCompanion(res verifier.Result) (verifier.CompanionResult, bool) {
+	if res.ProbeError != "" {
+		return verifier.CompanionResult{}, false
+	}
+	for _, c := range res.Companions {
+		if c.ProbeFailed {
+			return c, true
+		}
+	}
+	return verifier.CompanionResult{}, false
+}
+
+// staleCompanion returns the first companion below its declared
+// minimum, for post-install failure wording.
+func staleCompanion(res verifier.Result) (verifier.CompanionResult, bool) {
+	for _, c := range res.Companions {
+		if c.Status == verifier.StatusStale {
+			return c, true
+		}
+	}
+	return verifier.CompanionResult{}, false
 }
 
 // pathUnderAESBin reports whether p is a binary inside
