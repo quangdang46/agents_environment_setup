@@ -26,6 +26,15 @@ type blockingReader struct{ ch chan struct{} }
 
 func newBlockingReader() *blockingReader { return &blockingReader{ch: make(chan struct{})} }
 
+// hangBudget bounds the "this run finishes" assertions below. The
+// contract under test is that a run never blocks on input, not that it
+// finishes quickly: a full setup run measures ~3.6s unloaded, so a 5s
+// budget flakes under parallel package load (measured: the setup case
+// hit its 5s budget during `go test ./...` while passing standalone).
+// 30s still catches a genuine hang and stops asserting on scheduler
+// luck.
+const hangBudget = 30 * time.Second
+
 func (b *blockingReader) Read([]byte) (int, error) {
 	<-b.ch // never returns
 	return 0, io.EOF
@@ -54,7 +63,7 @@ func TestNonInteractiveNeverBlocksOnAnOpenSilentStdin(t *testing.T) {
 			t.Error("the run acted on a machine without confirmation; " +
 				"--non-interactive must refuse, not proceed")
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(hangBudget):
 		t.Fatal("--non-interactive blocked reading stdin; the flag that promises " +
 			"never to wait on input is waiting on input")
 	}
@@ -73,7 +82,7 @@ func TestNonInteractiveNeverBlocksOnForget(t *testing.T) {
 
 	select {
 	case <-done:
-	case <-time.After(5 * time.Second):
+	case <-time.After(hangBudget):
 		t.Fatal("`forget --non-interactive` blocked reading stdin")
 	}
 }
@@ -98,7 +107,7 @@ func TestLifecycleConfirmedRefusesUnderNonInteractive(t *testing.T) {
 			t.Error("--non-interactive confirmed a destructive action; " +
 				"it must refuse rather than wait for an answer")
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(hangBudget):
 		t.Fatal("lifecycleConfirmed blocked reading stdin under --non-interactive")
 	}
 }
@@ -179,7 +188,7 @@ func TestNonInteractiveNeverCallsAuthorize(t *testing.T) {
 
 	select {
 	case <-done:
-	case <-time.After(5 * time.Second):
+	case <-time.After(hangBudget):
 		t.Fatal("setup --non-interactive blocked on the privilege confirmation")
 	}
 	if asked {
