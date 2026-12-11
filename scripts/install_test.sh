@@ -459,6 +459,12 @@ case "${1:-}" in
     env)
         printf 'env args: %s\n' "$*" >> "$FAKE_LOG"
         exit 0 ;;
+    verify)
+        printf 'verify args: %s\n' "$*" >> "$FAKE_LOG"
+        exit "${FAKE_VERIFY_RC:-0}" ;;
+    doctor)
+        printf 'doctor args: %s\n' "$*" >> "$FAKE_LOG"
+        exit "${FAKE_DOCTOR_RC:-0}" ;;
     *) echo "fake aes: unknown command ${1:-}" >&2; exit 2 ;;
 esac
 FAKE
@@ -480,6 +486,8 @@ if [ "$RC" = "0" ]; then ok "--yes chain exits 0"; else bad "--yes chain exits 0
 if grep -q 'setup args: setup --yes --only jq' "$FAKE_LOG"; then ok "--yes and --only reach aes setup"; else bad "--yes and --only reach aes setup" "$(cat "$FAKE_LOG")"; fi
 if grep -q 'setup stdin: tty-marker' "$FAKE_LOG"; then ok "setup stdin comes from the tty, not the script pipe"; else bad "setup stdin comes from the tty" "$(cat "$FAKE_LOG")"; fi
 if grep -q 'env args: env --write --link-shell' "$FAKE_LOG"; then ok "shell environment is linked after setup"; else bad "shell environment is linked after setup" "$(cat "$FAKE_LOG")"; fi
+if grep -q 'verify args: verify --only jq' "$FAKE_LOG"; then ok "phase 6 verifies the installed selection scoped"; else bad "phase 6 verifies the installed selection scoped" "$(cat "$FAKE_LOG")"; fi
+if grep -q 'doctor args: doctor --only jq' "$FAKE_LOG"; then ok "phase 6 doctors the installed selection scoped"; else bad "phase 6 doctors the installed selection scoped" "$(cat "$FAKE_LOG")"; fi
 if grep -q 'sudo called' "$FAKE_LOG"; then bad "bootstrap itself never calls sudo" "$(cat "$FAKE_LOG")"; else ok "bootstrap itself never calls sudo"; fi
 case "$OUT" in *"Done — your AI coding environment is ready"*) ok "--yes prints the plain-language done summary" ;; *) bad "--yes prints the plain-language done summary" "$OUT" ;; esac
 
@@ -498,6 +506,21 @@ PREFIX="$WORK/chain-dry"
 RC=0; OUT=$(FAKE_LOG="$FAKE_LOG" FAKE_SETUP_RC=0 sh "$INSTALL_SH" --base-url "file://$FAKESRV" --version test --prefix "$PREFIX" --dry-run --only jq 2>&1) || RC=$?
 if [ "$RC" = "0" ] && grep -q -- '--dry-run' "$FAKE_LOG"; then ok "--dry-run reaches setup"; else bad "--dry-run reaches setup" "exit $RC: $OUT $(cat "$FAKE_LOG")"; fi
 if grep -q 'env args:' "$FAKE_LOG"; then bad "dry run does not link the shell" "$(cat "$FAKE_LOG")"; else ok "dry run does not link the shell"; fi
+if grep -q 'verify args:' "$FAKE_LOG"; then bad "dry run does not verify a selection it did not install" "$(cat "$FAKE_LOG")"; else ok "dry run does not verify a selection it did not install"; fi
+
+# Phase 6 failure is a verification failure of the whole one-liner: the
+# bootstrap must not print Done over a selection that does not verify.
+FAKE_LOG="$WORK/fake-verifyfail.log"; : > "$FAKE_LOG"
+PREFIX="$WORK/chain-verifyfail"
+RC=0; OUT=$(FAKE_LOG="$FAKE_LOG" FAKE_SETUP_RC=0 FAKE_VERIFY_RC=6 PATH="$FAKESUDO:$PATH" sh "$INSTALL_SH" --base-url "file://$FAKESRV" --version test --prefix "$PREFIX" --non-interactive --only jq 2>&1) || RC=$?
+if [ "$RC" = "6" ]; then ok "scoped verify failure exits 6"; else bad "scoped verify failure exits 6" "exit $RC: $OUT"; fi
+case "$OUT" in *"Done — your AI coding environment is ready"*) bad "verify failure does not print Done" "$OUT" ;; *) ok "verify failure does not print Done" ;; esac
+if grep -q 'doctor args:' "$FAKE_LOG"; then bad "doctor is skipped after a verify failure" "$(cat "$FAKE_LOG")"; else ok "doctor is skipped after a verify failure"; fi
+
+FAKE_LOG="$WORK/fake-doctorfail.log"; : > "$FAKE_LOG"
+PREFIX="$WORK/chain-doctorfail"
+RC=0; OUT=$(FAKE_LOG="$FAKE_LOG" FAKE_SETUP_RC=0 FAKE_DOCTOR_RC=6 PATH="$FAKESUDO:$PATH" sh "$INSTALL_SH" --base-url "file://$FAKESRV" --version test --prefix "$PREFIX" --non-interactive --only jq 2>&1) || RC=$?
+if [ "$RC" = "6" ]; then ok "scoped doctor failure exits 6"; else bad "scoped doctor failure exits 6" "exit $RC: $OUT"; fi
 
 PREFIX="$WORK/chain-notty"
 RC=0; OUT=$(AES_TTY="$WORK/no-such-tty" sh "$INSTALL_SH" --base-url "file://$FAKESRV" --version test --prefix "$PREFIX" --yes 2>&1) || RC=$?
