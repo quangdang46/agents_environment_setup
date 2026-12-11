@@ -259,10 +259,7 @@ func lifecycleConfirmed(app *App, f *Flags, extra any, what string) bool {
 // A pre-configured Registry (tests, and the TUI's SetupSelection, which
 // cannot reach this) is left untouched.
 func (a *App) registry(f *Flags) *installer.Registry {
-	if a.Registry == nil {
-		nonInteractive := f != nil && f.NonInteractive
-		a.Registry = installer.NewRegistryWithPrivilege(filepath.Join(a.Home, "bin"), nonInteractive)
-	}
+	a.configureRegistry(f)
 	return a.Registry
 }
 

@@ -15,6 +15,8 @@
 //	4  unsupported platform
 //	5  a manual privileged step is required
 //	6  verification failed after an install
+//	130 interrupted by SIGINT (state saved; resume command printed)
+//	143 terminated by SIGTERM (same)
 //
 // # --yes and --non-interactive are not synonyms
 //
@@ -58,6 +60,11 @@ const (
 	ExitUnsupportedPlatform = 4
 	ExitNeedsPrivilege      = 5
 	ExitVerifyFailed        = 6
+	// ExitInterrupted and ExitTerminated are the shell conventions for
+	// SIGINT and SIGTERM (128+signal). They are part of the contract so
+	// a wrapper can tell "the user stopped it, resume" from "it broke".
+	ExitInterrupted = 130
+	ExitTerminated  = 143
 )
 
 // UsageError is a bad invocation: an unknown flag, a missing argument, or a
@@ -176,7 +183,8 @@ func isFlagLike(s string) bool {
 func isDocumented(code int) bool {
 	switch code {
 	case ExitOK, ExitFailure, ExitUsage, ExitInvalidCatalog,
-		ExitUnsupportedPlatform, ExitNeedsPrivilege, ExitVerifyFailed:
+		ExitUnsupportedPlatform, ExitNeedsPrivilege, ExitVerifyFailed,
+		ExitInterrupted, ExitTerminated:
 		return true
 	}
 	return false
@@ -218,6 +226,13 @@ type Flags struct {
 	DryRun bool
 	// JSON selects machine-parseable output with no human prose.
 	JSON bool
+	// JSONFile writes the JSON envelope to a file instead of stdout,
+	// leaving stdout for the human summary. It exists for wrappers
+	// (the bootstrap script) that need both: a person watching the
+	// terminal and a machine reading the result. Combining it with
+	// JSON is a usage error — two destinations for one document is a
+	// contradiction, not a preference.
+	JSONFile string
 	// Force permits corrective action on a tool whose state disagrees with
 	// reality. It never widens the resolved set.
 	Force bool
@@ -292,6 +307,68 @@ type App struct {
 
 	// Registry resolves a strategy to an installer.
 	Registry *installer.Registry
+
+	// Context is the run's context: main wires it to SIGINT/SIGTERM so
+	// an interrupted setup can save state and print a resume command
+	// instead of dying mid-write. Nil means context.Background().
+	Context context.Context
+
+	// InterruptSignal, when set, reports which signal cancelled
+	// Context, so the exit code can be 130 for SIGINT and 143 for
+	// SIGTERM. Nil means SIGINT is assumed.
+	InterruptSignal func() os.Signal
+
+	// TTYFile is the terminal privileged interaction happens on. Nil
+	// means open /dev/tty on demand. It is a field so tests can hand
+	// in a pipe end or a temp file and observe the no-terminal paths
+	// without a real terminal.
+	TTYFile *os.File
+}
+
+// context returns the run context, defaulting to Background.
+func (a *App) context() context.Context {
+	if a.Context != nil {
+		return a.Context
+	}
+	return context.Background()
+}
+
+// interruptExitCode is the exit code for a signal-cancelled run.
+func (a *App) interruptExitCode() int {
+	if a.InterruptSignal != nil {
+		if sig := a.InterruptSignal(); sig != nil && sig.String() == "terminated" {
+			return ExitTerminated
+		}
+	}
+	return ExitInterrupted
+}
+
+// openTTY opens the controlling terminal for privileged interaction.
+//
+// /dev/tty, not stdin: under `curl | sh` stdin is the script pipe, and
+// a password prompt or confirmation read from it would consume script
+// bytes. /dev/tty names the terminal the process is attached to
+// regardless of where its streams point. The caller closes the file.
+func (a *App) openTTY() (*os.File, error) {
+	if a.TTYFile != nil {
+		return a.TTYFile, nil
+	}
+	return os.OpenFile("/dev/tty", os.O_RDWR, 0)
+}
+
+// privilegeMode maps the flags onto the installer's privilege mode.
+// --non-interactive is the stronger statement and wins over --yes.
+func privilegeMode(f *Flags) installer.PrivilegeMode {
+	if f == nil {
+		return installer.ModeInteractive
+	}
+	if f.NonInteractive {
+		return installer.ModeNonInteractive
+	}
+	if f.Yes {
+		return installer.ModeYes
+	}
+	return installer.ModeInteractive
 }
 
 // Version is the build version, set from main.
@@ -369,20 +446,20 @@ func (a *App) Run(args []string) int {
 		return ExitCode(err)
 	}
 
-	// The package installer needs to know whether it may ask, and it is built
-	// here rather than in main because main cannot know: it builds the default
-	// registry before argv is parsed, and whether --non-interactive was given
-	// is a fact about this invocation. Leaving the default in place meant a
-	// flag parsed correctly and threaded nowhere, and `aes setup
-	// --non-interactive` on an apt-backed tool prompted and then blocked
-	// reading stdin — the exact hang the flag exists to prevent.
-	if flags.NonInteractive {
-		a.Registry = installer.NewRegistryWithPrivilege(filepath.Join(a.Home, "bin"), true)
-	}
+	// The package installer needs to know whether it may ask, and it is
+	// configured here rather than in main because main cannot know: it
+	// builds the default registry before argv is parsed, and the
+	// privilege mode is a fact about this invocation. Leaving the
+	// default in place meant a flag parsed correctly and threaded
+	// nowhere: --non-interactive prompted and blocked on stdin, and
+	// --yes suppressed nothing at all. The registry is configured in
+	// place when one exists, so an injected registry (tests, the TUI)
+	// keeps its installers and gains only the mode.
+	a.configureRegistry(flags)
 
 	counter := &countingWriter{w: a.Out}
 	a.Out = counter
-	err = cmd.Run(context.Background(), a, flags, extra, rest)
+	err = cmd.Run(a.context(), a, flags, extra, rest)
 	a.Out = counter.w
 
 	if err != nil {
@@ -393,10 +470,43 @@ func (a *App) Run(args []string) int {
 		if flags.JSON && counter.n == 0 {
 			writeJSONError(a.Out, err, ExitCode(err))
 		}
+		// With --json-file the envelope belongs in the file. A command
+		// that failed before writing one (a catalog that would not
+		// load) still owes the file a document: a wrapper reading it
+		// must find the error, not a missing file.
+		if flags.JSONFile != "" {
+			if _, statErr := os.Stat(flags.JSONFile); statErr != nil {
+				_ = writeJSONFile(flags.JSONFile, newErrorPayload(err.Error(), ExitCode(err)))
+			}
+		}
 		fmt.Fprintf(a.Err, "aes: %v\n", err)
 		return ExitCode(err)
 	}
 	return ExitOK
+}
+
+// configureRegistry puts the package installer into this invocation's
+// privilege mode. A registry built elsewhere keeps its installers; only
+// the mode (and the streams confirmations use) is set on the package
+// installer it already holds.
+func (a *App) configureRegistry(f *Flags) {
+	mode := privilegeMode(f)
+	if a.Registry == nil {
+		a.Registry = installer.NewRegistryWithMode(filepath.Join(a.Home, "bin"), mode)
+		return
+	}
+	if p := a.Registry.PackageInstaller(); p != nil {
+		p.Mode = mode
+		// The legacy field mirrors the mode so no reader has to know
+		// which spelling a construction site used.
+		p.NonInteractive = mode == installer.ModeNonInteractive
+		if p.In == nil {
+			p.In = a.In
+		}
+		if p.Out == nil {
+			p.Out = a.Err
+		}
+	}
 }
 
 // countingWriter tracks how much a command wrote, so Run can tell an
@@ -428,6 +538,7 @@ func parseFlags(cmd *Command, args []string, errOut io.Writer) (*Flags, any, []s
 	fs.BoolVar(&f.DryRun, "dry-run", false, "resolve and print, change nothing")
 	fs.BoolVar(&f.AllowUnproven, "allow-unproven", false, "proceed with tools proven only on another platform")
 	fs.BoolVar(&f.JSON, "json", false, "machine-parseable output")
+	fs.StringVar(&f.JSONFile, "json-file", "", "write the JSON envelope to this file; stdout stays human")
 	fs.BoolVar(&f.Force, "force", false, "repair tools whose state disagrees with reality")
 	fs.BoolVar(&f.Verbose, "verbose", false, "more detail")
 	fs.BoolVar(&f.Quiet, "quiet", false, "suppress progress output on stderr")
@@ -460,6 +571,9 @@ func (a *App) validateFlags(f *Flags) error {
 	}
 	if f.Remote && f.Fixed {
 		return usagef("--remote and --fixed contradict each other: pick one catalog source")
+	}
+	if f.JSON && f.JSONFile != "" {
+		return usagef("--json and --json-file contradict each other: pick one destination for the JSON envelope")
 	}
 	return nil
 }
@@ -503,6 +617,7 @@ func (a *App) writeHelp(w io.Writer) {
 	fmt.Fprintf(w, "  --non-interactive  never prompt; resolve privilege with sudo -n\n")
 	fmt.Fprintf(w, "  --dry-run          resolve and print, change nothing\n")
 	fmt.Fprintf(w, "  --json             machine-parseable output on stdout\n")
+	fmt.Fprintf(w, "  --json-file <path> write the JSON envelope to a file; stdout stays human\n")
 	fmt.Fprintf(w, "  --force            repair state that disagrees with reality\n")
 	fmt.Fprintf(w, "  --only <tool>      resolve only this tool (repeatable)\n")
 	fmt.Fprintf(w, "  --exclude <tool>   skip this tool (repeatable)\n")
