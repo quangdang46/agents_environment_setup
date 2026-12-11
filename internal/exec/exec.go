@@ -212,6 +212,12 @@ type Options struct {
 	Timeout time.Duration
 	// Stdin is written to the process's standard input, then closed.
 	Stdin string
+	// StdinFile, when set, is the process's standard input directly. It
+	// exists for `sudo -v`: the password prompt must read from the
+	// terminal, and under `curl | sh` the process's own stdin is the
+	// script pipe, so the caller opens /dev/tty and hands the file here.
+	// StdinFile takes precedence over Stdin.
+	StdinFile *os.File
 	// Env replaces the environment. Nil inherits os.Environ().
 	Env []string
 	// NonInteractive is recorded on any PrivilegeError. It does not change
@@ -299,7 +305,9 @@ func run(ctx context.Context, cmd string, opts Options) (Result, error) {
 	shell.Stdout = &stdout
 	shell.Stderr = &stderr
 
-	if opts.Stdin != "" {
+	if opts.StdinFile != nil {
+		shell.Stdin = opts.StdinFile
+	} else if opts.Stdin != "" {
 		shell.Stdin = strings.NewReader(opts.Stdin)
 	}
 

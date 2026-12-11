@@ -120,16 +120,21 @@ func (p *PackageInstaller) Uninstall(ctx context.Context, a Action) (Outcome, er
 			return Removed(), nil
 		}
 
-		if p.NonInteractive {
+		if p.mode() == ModeNonInteractive {
 			auth := exec.Authorization{
 				Confirmed:      true,
 				NonInteractive: true,
 				Reason:         "apt remove (non-interactive)",
 			}
-			if _, err := p.privileged()(ctx, "sudo -n "+base, auth); err != nil {
-				plain := strings.TrimPrefix(base, "")
-				p.printf("aes: could not remove %s automatically. Run this yourself:\n\n    sudo %s\n\n", a.Tool, plain)
-				return Outcome{}, &exec.PrivilegeError{Command: "sudo " + plain, NonInteractive: true}
+			res, err := p.privileged()(ctx, "sudo -n "+base, auth)
+			if err != nil {
+				// Only a sudo refusal is a privilege problem; an apt
+				// failure keeps its own diagnosis.
+				if sudoRefused(res) {
+					p.printf("aes: could not remove %s automatically. Run this yourself:\n\n    sudo %s\n\n", a.Tool, base)
+					return Outcome{}, &exec.PrivilegeError{Command: "sudo " + base, NonInteractive: true}
+				}
+				return Outcome{}, fmt.Errorf("remove %s: %w%s", a.Tool, err, aptFailureDetail(res))
 			}
 			return Removed(), nil
 		}

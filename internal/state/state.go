@@ -17,6 +17,7 @@
 package state
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -185,13 +186,35 @@ func (s *Store) Len() int {
 	return len(s.file.Installed)
 }
 
-// Save writes the state atomically: marshal, write to a temp file in the same
-// directory, flush, rename over the target. A crash at any point leaves either
-// the old file or the new one. A failed save removes its temp file.
-func (s *Store) Save() error {
+// SaveIfChanged writes the state only when the bytes on disk differ from
+// what Save would write, and reports whether it wrote.
+//
+// Setup calls this after every verified tool, so an interrupted run keeps
+// the progress it already proved instead of losing it with the process.
+// The comparison is against the file's actual bytes, not an in-memory
+// dirty flag: a flag can disagree with the disk, the bytes cannot. A
+// missing or unreadable file counts as changed, so the write still happens
+// (and surfaces its own error if the directory is the problem).
+func (s *Store) SaveIfChanged() (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	data, err := s.marshalLocked()
+	if err != nil {
+		return false, err
+	}
+	if existing, err := os.ReadFile(s.path); err == nil && bytes.Equal(existing, data) {
+		return false, nil
+	}
+	if err := s.writeLocked(data); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// marshalLocked renders the file exactly as Save writes it. The caller
+// holds s.mu.
+func (s *Store) marshalLocked() ([]byte, error) {
 	if s.file.Version == 0 {
 		s.file.Version = Version
 	}
@@ -202,9 +225,27 @@ func (s *Store) Save() error {
 	// encoding/json sorts map keys, so identical input yields identical bytes.
 	data, err := json.MarshalIndent(s.file, "", "  ")
 	if err != nil {
-		return fmt.Errorf("marshal state: %w", err)
+		return nil, fmt.Errorf("marshal state: %w", err)
 	}
-	data = append(data, '\n')
+	return append(data, '\n'), nil
+}
+
+// Save writes the state atomically: marshal, write to a temp file in the same
+// directory, flush, rename over the target. A crash at any point leaves either
+// the old file or the new one. A failed save removes its temp file.
+func (s *Store) Save() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	data, err := s.marshalLocked()
+	if err != nil {
+		return err
+	}
+	return s.writeLocked(data)
+}
+
+// writeLocked commits data as the state file. The caller holds s.mu.
+func (s *Store) writeLocked(data []byte) error {
 
 	dir := filepath.Dir(s.path)
 	if err := os.MkdirAll(dir, DefaultDirMode); err != nil {

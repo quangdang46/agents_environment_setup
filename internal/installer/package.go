@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/quangdang46/agents_environment_setup/internal/exec"
 	"github.com/quangdang46/agents_environment_setup/internal/manifest"
@@ -22,6 +23,51 @@ import (
 // defaultKeyringsDir is where apt reads installed repository keys from. It is
 // a constant because it is not a choice: `signed-by=` points at it.
 const defaultKeyringsDir = "/usr/share/keyrings"
+
+// PrivilegeMode is how this run resolves the privilege question. It mirrors
+// the flag semantics in the spec: the three modes are distinct statements,
+// and collapsing any two of them is how a CI job ends up waiting on a
+// prompt nobody will answer.
+type PrivilegeMode int
+
+const (
+	// ModeInteractive prints each privileged command and asks before
+	// running it. It needs a terminal to ask on.
+	ModeInteractive PrivilegeMode = iota
+	// ModeYes prints every privileged command and runs it without asking
+	// again: the user said "I am at a terminal, don't ask me". The
+	// commands are still printed first (I14) and sudo still asks for the
+	// password itself, once.
+	ModeYes
+	// ModeNonInteractive never reads input. Privilege resolves through
+	// `sudo -n`; when that cannot work, the commands are printed for a
+	// human to run and the run exits 5.
+	ModeNonInteractive
+)
+
+// aptEnvPrefix pins apt's environment on every apt command aes runs.
+//
+// DEBIAN_FRONTEND=noninteractive stops maintainer scripts from opening
+// debconf dialogs nobody can answer under a one-command run.
+// NEEDRESTART_MODE=a stops needrestart from asking which services to
+// restart after a library upgrade — the same hang in a different costume.
+// The prefix rides inside the command string (via `env`) rather than the
+// process environment because sudo strips the environment it inherits,
+// and a variable that sudo dropped is a variable that was never set.
+const aptEnvPrefix = "env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a "
+
+// aptLockOption bounds how long apt waits for the dpkg lock instead of
+// failing the instant another package process holds it. A fresh machine
+// often has unattended-upgrades or cloud-init holding the lock for a
+// minute; failing there reports a broken install for a machine that was
+// merely busy.
+const aptLockOption = "-o DPkg::Lock::Timeout=120"
+
+// aptRetryDelays paces retries of transient apt failures (a mirror
+// hiccup, a lock that outlived its timeout). It is a variable so tests
+// can collapse it to zeros; production waits are seconds, not minutes,
+// because the deferred end-of-run pass is the longer retry.
+var aptRetryDelays = []time.Duration{0, 5 * time.Second, 15 * time.Second}
 
 // shaRe is a 64-character hex digest, lowercase.
 var shaRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
@@ -79,7 +125,35 @@ type PackageInstaller struct {
 
 	// NonInteractive suppresses prompting. The command is attempted with
 	// sudo -n so it can never block on a password.
+	//
+	// It predates Mode and is kept as the legacy spelling of
+	// ModeNonInteractive; mode() resolves the two so no caller has to
+	// know which one a given construction site used.
 	NonInteractive bool
+
+	// Mode is the privilege mode for this run. The CLI sets it from the
+	// flags; ModeInteractive (the zero value) is the default.
+	Mode PrivilegeMode
+
+	// TTY, when set, is the terminal privileged interaction happens on:
+	// `sudo -v` reads its password from it, and the interactive
+	// confirmation reads its answer from it. The CLI opens /dev/tty and
+	// hands it here because under `curl | sh` the process's own stdin
+	// is the script pipe, and a prompt read from the pipe consumes
+	// script bytes instead of an answer.
+	TTY *os.File
+
+	// Preauthorized records that the caller already printed every
+	// privileged command this run will execute and established sudo
+	// credentials once (see ValidateSudo). With it set, apt commands run
+	// under `sudo -n` without asking again — asking per tool after the
+	// batch was approved would be asking the same person the same
+	// question twenty times.
+	Preauthorized bool
+
+	// KeepaliveInterval paces the sudo credential refresh while a run is
+	// in flight. Zero means 60s.
+	KeepaliveInterval time.Duration
 
 	// KeyringsDir is where a declared apt source's keyring is installed.
 	// Defaults to /usr/share/keyrings, which is the path apt reads and the
@@ -106,7 +180,46 @@ type PackageInstaller struct {
 	// --verbose. It is set from the CLI post-resolution via SetVerboseLog,
 	// never from the manifest, so it cannot change what is installed (I8).
 	verbose bool
+
+	// reader is the one buffered reader confirmations are read through.
+	// Building a fresh bufio.Reader per prompt discards whatever the
+	// previous one buffered past the newline, so a piped "y\ny\n" lost
+	// its second answer. One reader for the run keeps both.
+	reader    *bufio.Reader
+	readerSrc io.Reader
+
+	// aptUpdated records that this run already refreshed the apt index.
+	// The refresh happens once per run, not once per tool: twenty
+	// refreshes of the same index buy nothing and cost a minute.
+	aptUpdated bool
+
+	// sourcesDone records tools whose declared apt source has already
+	// been installed by the batch preamble, so installApt does not
+	// prepare it a second time.
+	sourcesDone map[string]bool
+
+	// prepared holds apt-source files fetched and verified ahead of the
+	// privilege decision, waiting for their privileged install commands
+	// to run. Fetching and verifying need no elevation; only the final
+	// `install` into system paths does.
+	prepared map[string]*preparedAptSource
 }
+
+// mode resolves the effective privilege mode from Mode and the legacy
+// NonInteractive field.
+func (p *PackageInstaller) mode() PrivilegeMode {
+	if p.Mode != ModeInteractive {
+		return p.Mode
+	}
+	if p.NonInteractive {
+		return ModeNonInteractive
+	}
+	return ModeInteractive
+}
+
+// ModeOf reports the effective privilege mode. It exists for the CLI,
+// which must make the same mode decision the installer will.
+func (p *PackageInstaller) ModeOf() PrivilegeMode { return p.mode() }
 
 // defaultPrivilegeTimeout bounds a privileged install. It matches the
 // unprivileged default: a hung apt-get must not hang AES forever.
@@ -180,6 +293,130 @@ func (p *PackageInstaller) privileged() func(context.Context, string, exec.Autho
 	}
 }
 
+// privilegedOpts is privileged() with caller-supplied exec options. It
+// exists for `sudo -v`, whose password prompt must read from the
+// terminal file rather than the process's stdin.
+func (p *PackageInstaller) privilegedOpts(ctx context.Context, cmd string, auth exec.Authorization, opts exec.Options) (exec.Result, error) {
+	if p.RunPrivileged != nil {
+		return p.RunPrivileged(ctx, cmd)
+	}
+	if opts.Timeout <= 0 {
+		opts.Timeout = defaultPrivilegeTimeout
+	}
+	return exec.RunAuthorized(ctx, cmd, opts, auth)
+}
+
+// sudoAuth is the Authorization for a privileged command in this run's
+// mode. NonInteractive is set whenever the command must not prompt:
+// non-interactive mode, or a preauthorized batch whose credentials were
+// established once by ValidateSudo and are kept alive by the keepalive.
+func (p *PackageInstaller) sudoAuth(reason string) exec.Authorization {
+	return exec.Authorization{
+		Confirmed:      true,
+		NonInteractive: p.mode() == ModeNonInteractive || p.Preauthorized,
+		Reason:         reason,
+	}
+}
+
+// sudoPrefix is how a privileged command is spelled in this run's mode.
+func (p *PackageInstaller) sudoPrefix() string {
+	if p.mode() == ModeNonInteractive || p.Preauthorized {
+		return "sudo -n "
+	}
+	return "sudo "
+}
+
+// SudoValid reports whether sudo credentials are usable right now without
+// a password prompt: root, a NOPASSWD rule, or a live credential cache.
+func (p *PackageInstaller) SudoValid(ctx context.Context) bool {
+	if p.root() {
+		return true
+	}
+	_, err := p.privileged()(ctx, "sudo -n true", exec.Authorization{
+		Confirmed:      true,
+		NonInteractive: true,
+		Reason:         "check sudo credentials",
+	})
+	return err == nil
+}
+
+// ValidateSudo establishes sudo credentials once for the whole run.
+//
+// The caller prints every privileged command first (I14); this only
+// proves the password. `sudo -v` reads from p.TTY when one was opened,
+// so the prompt works even when the process's stdin is a pipe. In
+// non-interactive mode there is nothing to validate with: credentials
+// either already work or the run reports the commands for a human.
+//
+// A wrong password is a PrivilegeError, not a retry loop: sudo itself
+// allows its own attempts, and when it gives up the honest answer is
+// exit 5 with the commands printed.
+func (p *PackageInstaller) ValidateSudo(ctx context.Context) error {
+	if p.SudoValid(ctx) {
+		return nil
+	}
+	if p.mode() == ModeNonInteractive {
+		return &exec.PrivilegeError{Command: "sudo -v", NonInteractive: true}
+	}
+	opts := exec.Options{Timeout: defaultPrivilegeTimeout}
+	if p.TTY != nil {
+		opts.StdinFile = p.TTY
+	}
+	res, err := p.privilegedOpts(ctx, "sudo -v", exec.Authorization{
+		Confirmed: true,
+		Reason:    "establish sudo credentials for the printed commands",
+	}, opts)
+	if err != nil {
+		return &exec.PrivilegeError{Command: "sudo -v", NonInteractive: false}
+	}
+	_ = res
+	return nil
+}
+
+// StartKeepalive refreshes the sudo credential cache on an interval
+// until the returned stop function is called, so a long run does not
+// stop halfway through to ask for a password it already proved. The
+// refresh is `sudo -n true`: silent, and a failure is not fatal here —
+// the next privileged command will surface it with its own context.
+//
+// A sudoers `timestamp_timeout=0` defeats the refresh by design; the
+// run then asks per command, which is the machine's stated policy, not
+// a failure of this mechanism.
+func (p *PackageInstaller) StartKeepalive(ctx context.Context) func() {
+	if p.root() {
+		return func() {}
+	}
+	interval := p.KeepaliveInterval
+	if interval <= 0 {
+		interval = 60 * time.Second
+	}
+	done := make(chan struct{})
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				_, _ = p.privileged()(ctx, "sudo -n true", exec.Authorization{
+					Confirmed:      true,
+					NonInteractive: true,
+					Reason:         "keep sudo credentials alive",
+				})
+			}
+		}
+	}()
+	return func() {
+		close(done)
+		<-finished
+	}
+}
+
 // Install dispatches on the target's manager. It never dispatches on the
 // tool name (invariant I1).
 func (p *PackageInstaller) Install(ctx context.Context, a Action) error {
@@ -214,7 +451,6 @@ func (p *PackageInstaller) Install(ctx context.Context, a Action) error {
 
 // installApt implements the privilege model for apt.
 func (p *PackageInstaller) installApt(ctx context.Context, a Action) error {
-	pkg := a.Target.Package
 
 	// A declared apt source must exist BEFORE apt is asked for the package.
 	//
@@ -250,7 +486,130 @@ func (p *PackageInstaller) installApt(ctx context.Context, a Action) error {
 	// It is omitted otherwise. --reinstall re-unpacks every file of the
 	// package, so putting it on ordinary installs would rewrite files that
 	// were already correct on every setup run.
-	base := "apt-get install -y"
+	base, owners := p.aptInstallCommand(ctx, a)
+
+	// The apt source has to exist before apt is asked for the package, and
+	// preparing it is itself a privileged step: it writes a keyring to
+	// /usr/share/keyrings and a line to /etc/apt/sources.list.d. It used to run
+	// before the privilege check below, with its failures printed and
+	// discarded, so on a non-root machine the repository was never added and
+	// apt served whatever the distro index happened to carry. Measured
+	// 2026-09-30 on vault: the tool then reported "installed but verification
+	// says stale" against a 2.1.1 floor, which sends the user to look at a
+	// version number when the real fact is that nothing was installed.
+	//
+	// The fetch and the digest check need no elevation and happen now; the
+	// writes into system paths are privileged commands that run only after
+	// the same privilege decision as the install itself.
+	var sourceCmds []string
+	if !p.sourcesDone[a.Tool] {
+		work, err := p.AptWorkFor(ctx, a)
+		if err != nil {
+			return err
+		}
+		sourceCmds = work.SourceCommands
+		if len(sourceCmds) > 0 {
+			defer p.discardPrepared(a.Tool)
+		}
+	}
+
+	// A repair has to put the file back before dpkg is allowed to touch it.
+	//
+	// The restore is fetched here, after the apt source is prepared, because a
+	// package from a declared third-party repository is only in the index once
+	// that repository has been added. It runs before the privilege decision
+	// because fetching an archive into a temp directory needs no elevation.
+	//
+	// The extract itself is part of the privileged command, so the user sees
+	// one command and approves one command: the whole repair, in the order it
+	// has to happen. Splitting it into two privileged steps would ask the
+	// same person to approve the same repair twice.
+	if a.Force {
+		restore, cleanup := p.aptArchiveRestore(ctx, owners)
+		defer cleanup()
+		if restore != "" {
+			base = "sh -c " + exec.ShellQuote(restore+base)
+		}
+	}
+
+	// manual is the full command sequence a human would run by hand if
+	// escalation cannot happen automatically: source writes, the index
+	// refresh they require, then the install. A PrivilegeError that named
+	// only the install would send the user into an exit-5 loop, because
+	// running it changes nothing about the missing repository.
+	manual := manualAptCommand(sourceCmds, base)
+
+	// Already root: no escalation question arises. Containers and CI images
+	// land here, and it is why `aes test` needs no password.
+	//
+	// The commands carry no sudo, so they go down the UNprivileged path.
+	// Routing a command that needs no elevation through the privileged runner
+	// would have it claim an Authorization it never earned, and the gate would
+	// stop meaning anything the first time it was passed something true.
+	if p.root() {
+		if err := p.runSourceCommands(ctx, a.Tool, sourceCmds, manual); err != nil {
+			return err
+		}
+		if err := p.EnsureAptUpdate(ctx, manual); err != nil {
+			return err
+		}
+		res, err := p.unprivileged()(ctx, base)
+		if err != nil {
+			return fmt.Errorf("install %s: %w%s", a.Tool, err, aptFailureDetail(res))
+		}
+		return nil
+	}
+
+	if p.Preauthorized || p.mode() == ModeNonInteractive {
+		// The batch was printed and approved (or nobody is there to ask):
+		// run under sudo -n. A refusal is classified by runApt — only a
+		// real privilege denial becomes a PrivilegeError; an apt failure
+		// keeps its own diagnosis.
+		if p.Preauthorized {
+			p.printf("aes: running privileged command: sudo %s\n", base)
+		}
+		if err := p.runSourceCommands(ctx, a.Tool, sourceCmds, manual); err != nil {
+			return err
+		}
+		if err := p.EnsureAptUpdate(ctx, manual); err != nil {
+			return err
+		}
+		return p.runApt(ctx, a.Tool, p.sudoPrefix()+base, manual, p.sudoAuth("apt install"))
+	}
+
+	// Interactive or --yes. Print first — the user sees the exact commands
+	// before being asked, and before anything can run. --yes suppresses
+	// the question, never the printing (I14).
+	p.printPrivilegeBox(a.Tool, "sudo "+strings.Join(append(append([]string{}, sourceCmds...), base), " && sudo "))
+	if err := p.authorize(base); err != nil {
+		// authorize names only the install; widen it to the full manual
+		// sequence so the printed remedy actually remedies.
+		if pe, ok := err.(*exec.PrivilegeError); ok {
+			pe.Command = manual
+		}
+		return err
+	}
+	if err := p.runSourceCommands(ctx, a.Tool, sourceCmds, manual); err != nil {
+		return err
+	}
+	if err := p.EnsureAptUpdate(ctx, manual); err != nil {
+		return err
+	}
+	// Reached only because the commands were printed and then agreed to,
+	// which is the whole content of Confirmed.
+	return p.runApt(ctx, a.Tool, "sudo "+base, manual, p.sudoAuth("apt install (confirmed by the user)"))
+}
+
+// aptInstallCommand builds the apt install command for an action, and the
+// set of packages that own the tool's binary (the archive-restore set).
+//
+// The command carries the environment pin and the lock timeout on every
+// invocation: a one-command run cannot answer debconf dialogs, and a
+// lock held by unattended-upgrades for a minute is a busy machine, not a
+// broken one.
+func (p *PackageInstaller) aptInstallCommand(ctx context.Context, a Action) (string, []string) {
+	pkg := a.Target.Package
+	base := aptEnvPrefix + "apt-get " + aptLockOption + " install -y"
 	// pkgs is every package the command names, in the order it names them:
 	// the owner of the binary first, then the package the manifest names.
 	//
@@ -298,111 +657,172 @@ func (p *PackageInstaller) installApt(ctx context.Context, a Action) error {
 	}
 	pkgs = append(pkgs, pkg)
 	base += " " + strings.Join(pkgs, " ")
-
-	// The apt source has to exist before apt is asked for the package, and
-	// preparing it is itself a privileged step: it writes a keyring to
-	// /usr/share/keyrings and a line to /etc/apt/sources.list.d. It used to run
-	// before the privilege check below, with its failures printed and
-	// discarded, so on a non-root machine the repository was never added and
-	// apt served whatever the distro index happened to carry. Measured
-	// 2026-09-30 on vault: the tool then reported "installed but verification
-	// says stale" against a 2.1.1 floor, which sends the user to look at a
-	// version number when the real fact is that nothing was installed.
-	//
-	// `base` is computed first so the failure can name a command the user can
-	// actually run. A PrivilegeError whose Command is "create a temp keyring
-	// in /usr/share/keyrings" is a worse message than none: it is a sentence
-	// in the position where a command belongs, and the user who runs it gets a
-	// usage error.
-	if err := p.prepareAptSourcePrivileged(ctx, a, base); err != nil {
-		return err
-	}
-
-	// A repair has to put the file back before dpkg is allowed to touch it.
-	//
-	// The restore is fetched here, after the apt source is prepared, because a
-	// package from a declared third-party repository is only in the index once
-	// that repository has been added. It runs before the privilege decision
-	// because fetching an archive into a temp directory needs no elevation.
-	//
-	// The extract itself is part of the privileged command, so the user sees
-	// one command and approves one command: the whole repair, in the order it
-	// has to happen. Splitting it into two privileged steps would ask the
-	// same person to approve the same repair twice.
-	if a.Force {
-		restore, cleanup := p.aptArchiveRestore(ctx, owners)
-		defer cleanup()
-		if restore != "" {
-			base = "sh -c " + exec.ShellQuote(restore+base)
-		}
-	}
-
-	// Already root: no escalation question arises. Containers and CI images
-	// land here, and it is why `aes test` needs no password.
-	//
-	// The command carries no sudo, so it goes down the UNprivileged path.
-	// Routing a command that needs no elevation through the privileged runner
-	// would have it claim an Authorization it never earned, and the gate would
-	// stop meaning anything the first time it was passed something true.
-	if p.root() {
-		res, err := p.unprivileged()(ctx, base)
-		if err != nil {
-			return fmt.Errorf("install %s: %w%s", a.Tool, err, aptFailureDetail(res))
-		}
-		return nil
-	}
-
-	if p.NonInteractive {
-		// sudo -n fails immediately rather than prompting. Success means the
-		// install ran; failure means we stop and report. There is no retry:
-		// a second attempt is how a tool ends up waiting on a prompt that
-		// nobody is there to answer.
-		// Confirmed is true because `sudo -n` is itself the authorization: it
-		// cannot block on a password nobody is there to type, so there is
-		// nothing to ask and nothing to wait for. It fails fast and reports.
-		auth := exec.Authorization{
-			Confirmed:      true,
-			NonInteractive: true,
-			Reason:         "apt install (non-interactive)",
-		}
-		return p.runApt(ctx, a.Tool, "sudo -n "+base, auth)
-	}
-
-	// Interactive. Print first — the user sees the exact command before
-	// being asked, and before anything can run. The box is presentation
-	// only: what is printed, when, and what counts as confirmation are all
-	// unchanged (I14).
-	p.printPrivilegeBox(a.Tool, "sudo "+base)
-	if err := p.authorize(base); err != nil {
-		return err
-	}
-	// Reached only because the command was printed and then agreed to, which is
-	// the whole content of Confirmed.
-	auth := exec.Authorization{
-		Confirmed: true,
-		Reason:    "apt install (confirmed by the user)",
-	}
-	return p.runApt(ctx, a.Tool, "sudo "+base, auth)
+	return base, owners
 }
 
-// runApt executes an apt command, translating failure into a PrivilegeError
-// when escalation was involved.
+// aptUpdateCommand is the one index refresh a run performs.
+func aptUpdateCommand() string {
+	return aptEnvPrefix + "apt-get " + aptLockOption + " update"
+}
+
+// dpkgRepairCommand finishes any half-configured package state dpkg is
+// carrying. It runs before installs when `dpkg --audit` reports trouble:
+// an interrupted earlier transaction otherwise makes every subsequent
+// install fail with dpkg's complaint about a package aes never touched.
+const dpkgRepairCommand = "env DEBIAN_FRONTEND=noninteractive dpkg --configure -a"
+
+// manualAptCommand joins the privileged steps for one tool into the
+// single command sequence a human runs by hand: source writes, the
+// index refresh, the install — each under sudo, in the order they must
+// happen.
+func manualAptCommand(sourceCmds []string, install string) string {
+	parts := make([]string, 0, len(sourceCmds)+2)
+	for _, c := range sourceCmds {
+		parts = append(parts, "sudo "+c)
+	}
+	if len(sourceCmds) > 0 {
+		parts = append(parts, "sudo "+aptUpdateCommand())
+	}
+	parts = append(parts, "sudo "+install)
+	return strings.Join(parts, " && ")
+}
+
+// runPrivilegedStep runs one privileged command (spelled without sudo)
+// through the path this run's mode dictates: unprivileged as root, the
+// privileged runner otherwise. manual names the full hand-run sequence
+// for a PrivilegeError.
+func (p *PackageInstaller) runPrivilegedStep(ctx context.Context, cmd, manual string) (exec.Result, error) {
+	if p.root() {
+		return p.unprivileged()(ctx, cmd)
+	}
+	res, err := p.privileged()(ctx, p.sudoPrefix()+cmd, p.sudoAuth("apt privileged step"))
+	if err != nil && sudoRefused(res) {
+		return res, &exec.PrivilegeError{Command: manual, NonInteractive: p.mode() == ModeNonInteractive}
+	}
+	return res, err
+}
+
+// runSourceCommands executes a tool's prepared apt-source writes and
+// marks the source installed. The writes are privileged steps like any
+// other: they run only here, after the privilege decision, never while
+// the source is merely being prepared.
+func (p *PackageInstaller) runSourceCommands(ctx context.Context, tool string, cmds []string, manual string) error {
+	for _, cmd := range cmds {
+		res, err := p.runPrivilegedStep(ctx, cmd, manual)
+		if err != nil {
+			if _, ok := err.(*exec.PrivilegeError); ok {
+				return err
+			}
+			return fmt.Errorf("install %s: add apt source: %w%s", tool, err, aptFailureDetail(res))
+		}
+	}
+	if len(cmds) > 0 {
+		if p.sourcesDone == nil {
+			p.sourcesDone = map[string]bool{}
+		}
+		p.sourcesDone[tool] = true
+		p.discardPrepared(tool)
+	}
+	return nil
+}
+
+// EnsureAptUpdate refreshes the apt index once per run.
 //
-// On the failure path the printable command is emitted, because the user's
-// next move is to run it themselves and the CLI will exit 5.
-func (p *PackageInstaller) runApt(ctx context.Context, tool, cmd string, auth exec.Authorization) error {
-	res, err := p.privileged()(ctx, cmd, auth)
-	if err == nil {
+// A fresh machine's index is empty or stale, and installing against it
+// fails with "Unable to locate package" for packages that exist — the
+// failure reads as a broken catalog when the machine simply never
+// refreshed. One refresh per run is enough; per-tool refreshes of the
+// same index are pure cost. Transient failures (a mirror hiccup, a lock
+// outliving its timeout) retry on the short schedule; a sudo refusal is
+// a PrivilegeError naming manual.
+func (p *PackageInstaller) EnsureAptUpdate(ctx context.Context, manual string) error {
+	if p.aptUpdated {
 		return nil
 	}
-	if auth.NonInteractive {
-		// Strip the sudo prefix so the message shows the command, not the
-		// escalation wrapper.
-		plain := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(cmd, "sudo -n "), "sudo "))
-		p.printf("aes: could not install %s automatically. Run this yourself:\n\n    sudo %s\n\n", tool, plain)
-		return &exec.PrivilegeError{Command: "sudo " + plain, NonInteractive: true}
+	cmd := aptUpdateCommand()
+	var res exec.Result
+	var err error
+	for attempt, delay := range aptRetryDelays {
+		if delay > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(delay):
+			}
+		}
+		res, err = p.runPrivilegedStep(ctx, cmd, manual)
+		if err == nil {
+			p.aptUpdated = true
+			return nil
+		}
+		if _, ok := err.(*exec.PrivilegeError); ok {
+			return err
+		}
+		if !aptTransientOutput(res.Stdout + "\n" + res.Stderr) || attempt == len(aptRetryDelays)-1 {
+			break
+		}
+		p.detail("apt-get update failed transiently; retrying")
 	}
-	return fmt.Errorf("install %s: %w%s", tool, err, aptFailureDetail(res))
+	return fmt.Errorf("apt-get update: %w%s", err, aptFailureDetail(res))
+}
+
+// DpkgNeedsRepair reports whether `dpkg --audit` finds half-configured
+// state. The audit itself needs no privilege.
+func (p *PackageInstaller) DpkgNeedsRepair(ctx context.Context) bool {
+	res, err := p.unprivileged()(ctx, "dpkg --audit")
+	if err != nil {
+		return false
+	}
+	return strings.TrimSpace(res.Stdout) != ""
+}
+
+// RepairDpkg runs the dpkg repair step as a privileged command.
+func (p *PackageInstaller) RepairDpkg(ctx context.Context, manual string) error {
+	res, err := p.runPrivilegedStep(ctx, dpkgRepairCommand, manual)
+	if err != nil {
+		if _, ok := err.(*exec.PrivilegeError); ok {
+			return err
+		}
+		return fmt.Errorf("dpkg --configure -a: %w%s", err, aptFailureDetail(res))
+	}
+	return nil
+}
+
+// runApt executes an apt install command and classifies its failure.
+//
+// The classification is the contract: only a real privilege denial —
+// sudo refusing — becomes a PrivilegeError (exit 5, "run this
+// yourself"). An apt failure with working sudo (a package that does not
+// exist, a dpkg script error) keeps its own diagnosis and exits 6.
+// Mapping every non-interactive apt failure to exit 5 told users to run
+// by hand a command that would fail identically by hand, and hid the
+// real error behind a privilege story.
+//
+// A transient failure (lock contention, a network hiccup) retries once
+// here; the CLI's deferred end-of-run pass is the longer retry.
+func (p *PackageInstaller) runApt(ctx context.Context, tool, cmd, manual string, auth exec.Authorization) error {
+	for attempt := 0; ; attempt++ {
+		res, err := p.privileged()(ctx, cmd, auth)
+		if err == nil {
+			return nil
+		}
+		if sudoRefused(res) {
+			p.printf("aes: could not install %s automatically. Run this yourself:\n\n    %s\n\n", tool, manual)
+			return &exec.PrivilegeError{Command: manual, NonInteractive: p.mode() == ModeNonInteractive}
+		}
+		if attempt == 0 && aptTransientOutput(res.Stdout+"\n"+res.Stderr) {
+			p.detail("apt install of %s failed transiently; retrying once", tool)
+			if d := aptRetryDelays[len(aptRetryDelays)-1]; d > 0 {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(d):
+				}
+			}
+			continue
+		}
+		return fmt.Errorf("install %s: %w%s", tool, err, aptFailureDetail(res))
+	}
 }
 
 // ownerPackage returns the apt packages that own the file named name, joined
@@ -629,16 +1049,30 @@ func aptFailureDetail(res exec.Result) string {
 // Anything other than an explicit yes is a no. An EOF — which is what a
 // closed or non-interactive stdin looks like — is a no, so a command can
 // never run merely because nobody answered (I14).
+//
+// --yes answers the question in advance: the command was printed, and
+// the user already said not to ask. What --yes never suppresses is the
+// printing, which happens before this is called.
+//
+// An input that cannot be a terminal is refused before any read: a
+// pipe held open by a parent process blocks ReadString forever, and a
+// hang is the one answer worse than a no. The refusal is a
+// PrivilegeError, so the run reports the command and exits 5 instead
+// of waiting for input that cannot come.
 func (p *PackageInstaller) authorize(command string) error {
+	if p.mode() == ModeYes {
+		return nil
+	}
 	if p.Authorize != nil {
 		return p.Authorize(context.Background(), command)
 	}
-	in := p.In
-	if in == nil {
-		in = os.Stdin
+	in := p.confirmInput()
+	if f, ok := in.(*os.File); ok && !isTerminalFile(f) {
+		p.printf("aes: no terminal to confirm on; not running: sudo %s\n", command)
+		return &exec.PrivilegeError{Command: "sudo " + command, NonInteractive: false}
 	}
 	p.printf("Run it now? [y/N] ")
-	answer, err := bufio.NewReader(in).ReadString('\n')
+	answer, err := p.sharedReader(in).ReadString('\n')
 	if err != nil && answer == "" {
 		// EOF with nothing read: no confirmation was given.
 		p.printf("\nnot confirmed\n")
@@ -650,6 +1084,41 @@ func (p *PackageInstaller) authorize(command string) error {
 	default:
 		return &exec.PrivilegeError{Command: "sudo " + command, NonInteractive: false}
 	}
+}
+
+// confirmInput is where confirmations are read from: the opened
+// terminal when the caller provided one, else the configured input,
+// else stdin.
+func (p *PackageInstaller) confirmInput() io.Reader {
+	if p.TTY != nil {
+		return p.TTY
+	}
+	if p.In != nil {
+		return p.In
+	}
+	return os.Stdin
+}
+
+// sharedReader returns the one buffered reader for in, building it on
+// first use. A fresh reader per prompt would discard whatever the
+// previous one buffered past its newline.
+func (p *PackageInstaller) sharedReader(in io.Reader) *bufio.Reader {
+	if p.reader == nil || p.readerSrc != in {
+		p.reader = bufio.NewReader(in)
+		p.readerSrc = in
+	}
+	return p.reader
+}
+
+// isTerminalFile reports whether f is a character device a person
+// could type on. A pipe or a regular file is not: reading a
+// confirmation from either is either a hang or an answer nobody gave.
+func isTerminalFile(f *os.File) bool {
+	info, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	return info.Mode()&os.ModeCharDevice != 0
 }
 
 func (p *PackageInstaller) printf(format string, args ...any) {
@@ -760,137 +1229,210 @@ func dearmorKeyring(path string) ([]byte, error) {
 	return out, nil
 }
 
-// prepareAptSourcePrivileged adds a declared third-party apt repository, on the
-// same footing as the install it exists to prepare for.
-//
-// Every step it performs writes to a root-owned path — /usr/share/keyrings and
-// /etc/apt/sources.list.d — so on a machine that is not root it cannot succeed.
-// It used to be called before the privilege check and its failures were
-// printed and discarded, which is how `vault` came to report "installed but
-// verification says stale" on 2026-09-30: the keyring was never written, apt
-// served the distro's 2.0.1, and the tool was called stale against a 2.1.1
-// floor. The user is sent to look at a version number when the real fact is
-// that nothing was installed.
-//
-// So the write failures are RETURNED, and the caller turns them into the same
-// exit-5 "run this yourself" it uses for any other privileged step.
-func (p *PackageInstaller) prepareAptSourcePrivileged(ctx context.Context, a Action, installCmd string) error {
-	src := a.Target.AptSource
-	if src == nil {
-		return nil
+// AptWork is the privileged work one apt action needs, computed before
+// any of it runs: the apt-source writes (when the tool declares a
+// source) and the install command, each spelled without sudo. The CLI
+// gathers the AptWork of every action that needs installing, prints the
+// whole batch, and establishes sudo credentials once — so the user sees
+// every privileged command of the run before the first one executes.
+type AptWork struct {
+	Tool string
+	// SourceCommands install the declared apt source: the keyring and
+	// the sources list, into their system paths.
+	SourceCommands []string
+	// InstallCommand is the apt install itself.
+	InstallCommand string
+}
+
+// Commands returns every privileged command of this work in execution
+// order, without sudo prefixes: source writes, the index refresh they
+// require, the install.
+func (w AptWork) Commands() []string {
+	out := make([]string, 0, len(w.SourceCommands)+2)
+	out = append(out, w.SourceCommands...)
+	if len(w.SourceCommands) > 0 {
+		out = append(out, aptUpdateCommand())
 	}
-	if strings.TrimSpace(src.KeyringURL) == "" {
-		return nil
+	out = append(out, w.InstallCommand)
+	return out
+}
+
+// preparedAptSource is a fetched, verified apt source waiting for its
+// privileged install commands to run. The files live in a temp
+// directory: nothing has touched a system path yet.
+type preparedAptSource struct {
+	keyringFile string // dearmored keyring bytes, ready to install
+	sourcesFile string // the sources.list line, ready to install
+	keyringDst  string
+	sourcesDst  string
+	cleanup     func()
+}
+
+// AptWorkFor computes the privileged work for an apt action. Computing
+// it fetches and verifies a declared apt source's keyring — work that
+// needs no elevation — but writes nothing to a system path. The writes
+// are returned as commands for the caller to authorize and run.
+//
+// It is idempotent within a run: a second call for the same tool
+// returns the same prepared source rather than fetching again.
+func (p *PackageInstaller) AptWorkFor(ctx context.Context, a Action) (AptWork, error) {
+	install, _ := p.aptInstallCommand(ctx, a)
+	work := AptWork{Tool: a.Tool, InstallCommand: install}
+	src := a.Target.AptSource
+	if src == nil || strings.TrimSpace(src.KeyringURL) == "" {
+		return work, nil
 	}
 	if !shaRe.MatchString(src.KeyringSHA256) {
 		// A malformed digest is a manifest error, not a runtime one. Refuse
 		// rather than fetch a key we cannot check.
-		return fmt.Errorf("aes: %s declares apt_source.keyring_sha256 %q, which is not 64 hex characters",
+		return work, fmt.Errorf("aes: %s declares apt_source.keyring_sha256 %q, which is not 64 hex characters",
 			a.Tool, src.KeyringSHA256)
 	}
-	return p.prepareAptSource(ctx, a, installCmd)
+	prep, err := p.prepareAptSourceFiles(ctx, a)
+	if err != nil {
+		return work, err
+	}
+	work.SourceCommands = []string{
+		"install -D -m 644 " + prep.keyringFile + " " + prep.keyringDst,
+		"install -D -m 644 " + prep.sourcesFile + " " + prep.sourcesDst,
+	}
+	return work, nil
 }
 
-// prepareAptSource performs the writes. It returns the FIRST failure rather
-// than printing and continuing, so a caller can tell a completed step from an
-// abandoned one.
-func (p *PackageInstaller) prepareAptSource(ctx context.Context, a Action, installCmd string) error {
+// prepareAptSourceFiles fetches, verifies and dearmors a declared apt
+// source's keyring into a temp directory and renders its sources line
+// beside it. No system path is touched: the keyring apt will read does
+// not exist until a privileged `install` command puts it there, after
+// the privilege decision.
+//
+// The key is verified against the digest in the manifest before it is
+// trusted. A keyring is what makes apt accept packages from a
+// repository at all, so an unverified one is not a lesser risk than an
+// unverified binary — it is the thing that decides which binaries are
+// acceptable.
+func (p *PackageInstaller) prepareAptSourceFiles(ctx context.Context, a Action) (*preparedAptSource, error) {
+	if prep, ok := p.prepared[a.Tool]; ok {
+		return prep, nil
+	}
 	src := a.Target.AptSource
-
 	dir := p.KeyringsDir
 	if dir == "" {
 		dir = defaultKeyringsDir
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return p.aptSourceFailed(a, installCmd, "create "+dir, err)
+	keyringDst := filepath.Join(dir, a.Tool+"-archive-keyring.gpg")
+	sourcesDst := "/etc/apt/sources.list.d/" + a.Tool + ".list"
+	if !shellSafePath.MatchString(keyringDst) || !shellSafePath.MatchString(sourcesDst) {
+		return nil, fmt.Errorf("aes: %s: apt source destination is not shell-safe", a.Tool)
 	}
-	dst := filepath.Join(dir, a.Tool+"-archive-keyring.gpg")
 
-	// Fetch to a temp file beside the destination, verify, then rename. A
-	// partial download must never become the keyring apt reads.
-	tmp, err := os.CreateTemp(dir, ".keyring-*")
+	tmpDir, err := os.MkdirTemp("", "aes-apt-source-")
 	if err != nil {
-		return p.aptSourceFailed(a, installCmd, "create a temp keyring in "+dir, err)
+		return nil, fmt.Errorf("aes: %s: create temp dir for apt source: %w", a.Tool, err)
 	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
+	cleanup := func() { os.RemoveAll(tmpDir) }
+	if !shellSafePath.MatchString(tmpDir) {
+		cleanup()
+		return nil, fmt.Errorf("aes: %s: temp dir for apt source is not shell-safe", a.Tool)
+	}
 
-	if err := downloadFile(ctx, src.KeyringURL, tmp); err != nil {
-		tmp.Close()
-		return p.aptSourceFailed(a, installCmd, "fetch the apt keyring", err)
+	keyringFile := filepath.Join(tmpDir, "keyring.gpg")
+	f, err := os.Create(keyringFile)
+	if err != nil {
+		cleanup()
+		return nil, fmt.Errorf("aes: %s: create temp keyring: %w", a.Tool, err)
 	}
-	tmp.Close()
+	if err := downloadFile(ctx, src.KeyringURL, f); err != nil {
+		f.Close()
+		cleanup()
+		return nil, fmt.Errorf("aes: %s: fetch the apt keyring: %w", a.Tool, err)
+	}
+	f.Close()
 
 	// The digest is checked against the bytes as DOWNLOADED, before any
-	// conversion. The manifest pins what came off the wire; a keyring rewritten
-	// into a different encoding on the way in would be a manifest claim about
-	// bytes the user never saw.
-	if err := verifyFile(tmpName, src.KeyringSHA256); err != nil {
-		return p.aptSourceFailed(a, installCmd, "verify the apt keyring", err)
+	// conversion. The manifest pins what came off the wire; a keyring
+	// rewritten into a different encoding on the way in would be a
+	// manifest claim about bytes the user never saw.
+	if err := verifyFile(keyringFile, src.KeyringSHA256); err != nil {
+		cleanup()
+		return nil, fmt.Errorf("aes: %s: verify the apt keyring: %w", a.Tool, err)
 	}
 	// apt's signed-by= needs a BINARY keyring. A repository that publishes
-	// the armored form (postgresql.org does: ACCC4CF8.asc) is written
-	// verbatim to the file apt reads, and apt then reports NO_PUBKEY for a key
-	// that is right there in the file — the failure looks like a missing key
-	// rather than a format mismatch. gpg --dearmor converts; the key material
-	// is the same, only the envelope changes.
-	dearmored, err := dearmorKeyring(tmpName)
+	// the armored form (postgresql.org does: ACCC4CF8.asc) written verbatim
+	// makes apt report NO_PUBKEY for a key that is right there in the
+	// file — the failure looks like a missing key rather than a format
+	// mismatch. gpg --dearmor converts; the key material is the same,
+	// only the envelope changes.
+	dearmored, err := dearmorKeyring(keyringFile)
 	if err != nil {
-		return p.aptSourceFailed(a, installCmd, "dearmor the apt keyring", err)
+		cleanup()
+		return nil, fmt.Errorf("aes: %s: dearmor the apt keyring: %w", a.Tool, err)
 	}
-	if err := os.WriteFile(tmpName, dearmored, 0o644); err != nil {
-		return p.aptSourceFailed(a, installCmd, "write the dearmored keyring", err)
-	}
-	if err := os.Chmod(tmpName, 0o644); err != nil {
-		return p.aptSourceFailed(a, installCmd, "chmod the keyring", err)
-	}
-	if err := os.Rename(tmpName, dst); err != nil {
-		return p.aptSourceFailed(a, installCmd, "install the keyring to "+dst, err)
+	if err := os.WriteFile(keyringFile, dearmored, 0o644); err != nil {
+		cleanup()
+		return nil, fmt.Errorf("aes: %s: write the dearmored keyring: %w", a.Tool, err)
 	}
 
-	// The sources list is written last, so a failure above leaves apt
-	// configured for repositories it cannot verify rather than the reverse.
-	line := fmt.Sprintf("deb [signed-by=%s] %s\n", dst, src.URL)
-	if err := os.WriteFile("/etc/apt/sources.list.d/"+a.Tool+".list",
-		[]byte(line), 0o644); err != nil {
-		return p.aptSourceFailed(a, installCmd, "write the apt sources list", err)
+	sourcesFile := filepath.Join(tmpDir, "source.list")
+	line := fmt.Sprintf("deb [signed-by=%s] %s\n", keyringDst, src.URL)
+	if err := os.WriteFile(sourcesFile, []byte(line), 0o644); err != nil {
+		cleanup()
+		return nil, fmt.Errorf("aes: %s: write the apt sources list: %w", a.Tool, err)
 	}
 
-	// The index refresh uses the same root/unprivileged choice installApt
-	// makes, for the same reason: a command that needs no elevation must not
-	// go down the privileged path, or the gate stops meaning anything the
-	// first time something true is passed to it.
-	update := func(ctx context.Context, cmd string) (exec.Result, error) {
-		if p.root() {
-			return p.unprivileged()(ctx, cmd)
-		}
-		return p.privileged()(ctx, cmd, exec.Authorization{
-			Confirmed:      true,
-			NonInteractive: p.NonInteractive,
-			Reason:         "apt-get update after adding a declared source",
-		})
+	prep := &preparedAptSource{
+		keyringFile: keyringFile,
+		sourcesFile: sourcesFile,
+		keyringDst:  keyringDst,
+		sourcesDst:  sourcesDst,
+		cleanup:     cleanup,
 	}
-	if _, err := update(ctx, "apt-get update -qq"); err != nil {
-		return p.aptSourceFailed(a, installCmd, "refresh the apt index after adding the source", err)
+	if p.prepared == nil {
+		p.prepared = map[string]*preparedAptSource{}
 	}
-	return nil
+	p.prepared[a.Tool] = prep
+	return prep, nil
 }
 
-// aptSourceFailed reports a failed apt-source step as a PrivilegeError when the
-// caller is not root, and as an ordinary error otherwise.
-//
-// The distinction is the whole point. A non-root machine cannot write to
-// /usr/share/keyrings, and reporting that as a plain failure produced the
-// worst possible diagnosis: `vault` reported "installed but verification says
-// stale", sending the user to look at a version floor, when in fact nothing had
-// been installed and the real fact was that a privileged step was needed. A
-// PrivilegeError is what makes the CLI print the command and exit 5.
-func (p *PackageInstaller) aptSourceFailed(a Action, installCmd, what string, err error) error {
-	msg := fmt.Errorf("aes: %s: %w", what, err)
-	if p.root() {
-		return msg
+// discardPrepared removes a tool's prepared apt-source files.
+func (p *PackageInstaller) discardPrepared(tool string) {
+	if prep, ok := p.prepared[tool]; ok {
+		prep.cleanup()
+		delete(p.prepared, tool)
 	}
-	return &exec.PrivilegeError{Command: "sudo " + installCmd, NonInteractive: p.NonInteractive}
+}
+
+// CleanupPrepared removes every prepared apt-source temp file. The CLI
+// calls it at the end of a run; a source already installed has been
+// discarded by then, so this only reaps work that never ran.
+func (p *PackageInstaller) CleanupPrepared() {
+	for tool := range p.prepared {
+		p.discardPrepared(tool)
+	}
+}
+
+// RunAptPreamble executes the privileged preamble of a batch: the dpkg
+// repair when one is needed, every tool's apt-source writes, then the
+// one index refresh. It runs after the caller has printed the batch and
+// established credentials, and it marks each source installed so the
+// per-tool installs that follow do not prepare it again.
+//
+// manual is the full hand-run sequence for the batch, named in a
+// PrivilegeError if sudo refuses mid-preamble.
+func (p *PackageInstaller) RunAptPreamble(ctx context.Context, works []AptWork, repairDpkg bool, manual string) error {
+	if repairDpkg {
+		if err := p.RepairDpkg(ctx, manual); err != nil {
+			return err
+		}
+	}
+	for _, w := range works {
+		if len(w.SourceCommands) == 0 || p.sourcesDone[w.Tool] {
+			continue
+		}
+		if err := p.runSourceCommands(ctx, w.Tool, w.SourceCommands, manual); err != nil {
+			return err
+		}
+	}
+	return p.EnsureAptUpdate(ctx, manual)
 }
 
 // downloadFile streams url to dest, refusing to write more than maxAssetBytes.
