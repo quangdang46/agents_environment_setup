@@ -313,6 +313,97 @@ func TestEcosystemSurfacesRunnerFailure(t *testing.T) {
 	}
 }
 
+// M8: an empty destination answer must not be cached. Setup asks for
+// destinations before the toolchain exists — npm is installed by the same
+// run that later needs npm's bin dir on PATH. The sync.Once cache made
+// the first empty answer permanent, so the run could install npm, then
+// verify npm tools as missing for want of a directory it had asked about
+// too early and never asked again.
+func TestDestinationDoesNotCacheEmptyOrFailedProbe(t *testing.T) {
+	t.Parallel()
+
+	t.Run("error then success", func(t *testing.T) {
+		t.Parallel()
+		calls := 0
+		e := NewEcosystem("npm", "npm", func(string) string { return "" },
+			func(context.Context) (string, error) {
+				calls++
+				if calls == 1 {
+					return "", errors.New("npm: command not found")
+				}
+				return "/opt/npm/bin", nil
+			})
+		if got := e.Destination(context.Background()); got != "" {
+			t.Errorf("first Destination = %q, want \"\" while npm is absent", got)
+		}
+		if got := e.Destination(context.Background()); got != "/opt/npm/bin" {
+			t.Errorf("second Destination = %q, want /opt/npm/bin — the empty first answer was cached", got)
+		}
+		if got := e.Destination(context.Background()); got != "/opt/npm/bin" {
+			t.Errorf("third Destination = %q, want the cached /opt/npm/bin", got)
+		}
+		if calls != 2 {
+			t.Errorf("binDir probed %d times, want 2 (fail, succeed, then cached)", calls)
+		}
+	})
+
+	t.Run("empty then success", func(t *testing.T) {
+		t.Parallel()
+		calls := 0
+		e := NewEcosystem("npm", "npm", func(string) string { return "" },
+			func(context.Context) (string, error) {
+				calls++
+				if calls == 1 {
+					return "", nil // NPMBinDir's shape when the probe fails
+				}
+				return "/opt/npm/bin", nil
+			})
+		if got := e.Destination(context.Background()); got != "" {
+			t.Errorf("first Destination = %q, want \"\"", got)
+		}
+		if got := e.Destination(context.Background()); got != "/opt/npm/bin" {
+			t.Errorf("second Destination = %q, want /opt/npm/bin — an empty nil-error answer was cached", got)
+		}
+		if calls != 2 {
+			t.Errorf("binDir probed %d times, want 2", calls)
+		}
+	})
+
+	t.Run("concurrent callers share one resolved answer", func(t *testing.T) {
+		t.Parallel()
+		e := NewEcosystem("go", "go", func(string) string { return "" },
+			func(context.Context) (string, error) { return "/opt/go/bin", nil })
+		done := make(chan string, 8)
+		for range 8 {
+			go func() { done <- e.Destination(context.Background()) }()
+		}
+		for range 8 {
+			if got := <-done; got != "/opt/go/bin" {
+				t.Errorf("concurrent Destination = %q, want /opt/go/bin", got)
+			}
+		}
+	})
+}
+
+// destinationFor reports ok=false for an unresolvable destination, not
+// ("", true): callers add the directory to PATH, and an empty PATH entry
+// means the current directory to a shell.
+func TestDestinationForEmptyIsNotOK(t *testing.T) {
+	t.Parallel()
+
+	empty := NewEcosystem("npm", "npm", func(string) string { return "" },
+		func(context.Context) (string, error) { return "", nil })
+	if dir, ok := destinationFor(context.Background(), empty); ok || dir != "" {
+		t.Errorf("destinationFor(empty) = (%q, %v), want (\"\", false)", dir, ok)
+	}
+
+	full := NewEcosystem("go", "go", func(string) string { return "" },
+		func(context.Context) (string, error) { return "/opt/go/bin", nil })
+	if dir, ok := destinationFor(context.Background(), full); !ok || dir != "/opt/go/bin" {
+		t.Errorf("destinationFor(full) = (%q, %v), want (/opt/go/bin, true)", dir, ok)
+	}
+}
+
 // The npm prefix probe must be bounded by npmPrefixTimeout, not by the
 // install runner's DefaultTimeout.
 //

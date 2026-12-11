@@ -61,9 +61,12 @@ type Ecosystem struct {
 	verbose    bool
 	verboseLog io.Writer
 
-	once   sync.Once
-	cached string
-	err    error
+	// destMu guards the Destination cache. destResolved is true only
+	// after binDir produced a non-empty directory without error; an
+	// empty or failed probe is never cached (see Destination).
+	destMu       sync.Mutex
+	destCached   string
+	destResolved bool
 }
 
 // NewEcosystem builds an Ecosystem with the defaults filled in.
@@ -187,13 +190,30 @@ func (e *Ecosystem) coordinate(a Action) (string, error) {
 // commands: a go-installed tool that nobody added to PATH installed
 // successfully and is not runnable — a broken setup wearing a success message.
 func (e *Ecosystem) Destination(ctx context.Context) string {
-	e.once.Do(func() {
-		if e.binDir == nil {
-			return
-		}
-		e.cached, e.err = e.binDir(ctx)
-	})
-	return e.cached
+	e.destMu.Lock()
+	defer e.destMu.Unlock()
+	if e.destResolved {
+		return e.destCached
+	}
+	if e.binDir == nil {
+		return ""
+	}
+	dir, err := e.binDir(ctx)
+	if err != nil || dir == "" {
+		// Deliberately not cached. The probe runs before the toolchain
+		// necessarily exists: setup asks for every strategy's destination
+		// up front to build PATH, on a machine where npm may only be
+		// installed minutes later by the same run. Caching that first
+		// empty answer (the sync.Once shape this replaced) made the
+		// empty result permanent for the process, so npm tools installed
+		// later in the run verified as missing whenever npm's prefix was
+		// not already on the system PATH (M8). An empty answer is a fact
+		// about now, not about the run; the next call probes again.
+		return ""
+	}
+	e.destCached = dir
+	e.destResolved = true
+	return dir
 }
 
 // Destiner is implemented by installers that place binaries somewhere AES
@@ -204,10 +224,21 @@ type Destiner interface {
 }
 
 // destinationFor is the shared lookup behind Registry.DestinationFor.
+//
+// An empty directory reports ok=false, the same answer as a strategy with
+// no destination at all: every caller treats "" as "contributes nothing"
+// (setup's retain step checks dest != "", binOnPathForStrategies skips
+// empty dirs, envgen's pathEntries skips !ok and ""), so reporting
+// ("", true) only invited a caller to add an empty PATH entry — which a
+// shell reads as the current directory.
 func destinationFor(ctx context.Context, inst Installer) (string, bool) {
 	d, ok := inst.(Destiner)
 	if !ok {
 		return "", false
 	}
-	return d.Destination(ctx), true
+	dir := d.Destination(ctx)
+	if dir == "" {
+		return "", false
+	}
+	return dir, true
 }
