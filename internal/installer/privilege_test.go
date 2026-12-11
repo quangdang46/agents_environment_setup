@@ -295,6 +295,46 @@ func TestRunAptPreambleRepairsDpkgFirst(t *testing.T) {
 	}
 }
 
+// SudoCacheWorks is the probe that tells sudo-once apart from a
+// timestamp_timeout=0 machine: the password is accepted, the cache
+// never sticks, and `sudo -n true` fails immediately after `sudo -v`
+// succeeded. Root trivially "caches" — there is no password to repeat.
+func TestSudoCacheWorksDetectsTimestampTimeoutZero(t *testing.T) {
+	t.Parallel()
+
+	noCache := &PackageInstaller{
+		IsRoot: func() bool { return false },
+		RunPrivileged: func(_ context.Context, cmd string) (exec.Result, error) {
+			if cmd == "sudo -n true" {
+				return exec.Result{ExitCode: 1, Stderr: "sudo: a password is required"},
+					errors.New("sudo: a password is required")
+			}
+			return exec.Result{ExitCode: 0}, nil
+		},
+	}
+	if err := noCache.ValidateSudo(context.Background()); err != nil {
+		t.Fatalf("ValidateSudo on a no-cache sudo: %v (the password itself is fine)", err)
+	}
+	if noCache.SudoCacheWorks(context.Background()) {
+		t.Error("SudoCacheWorks = true, want false when sudo -n true fails right after sudo -v")
+	}
+
+	caching := &PackageInstaller{
+		IsRoot: func() bool { return false },
+		RunPrivileged: func(_ context.Context, cmd string) (exec.Result, error) {
+			return exec.Result{ExitCode: 0}, nil
+		},
+	}
+	if !caching.SudoCacheWorks(context.Background()) {
+		t.Error("SudoCacheWorks = false, want true when sudo -n true succeeds")
+	}
+
+	root := &PackageInstaller{IsRoot: func() bool { return true }}
+	if !root.SudoCacheWorks(context.Background()) {
+		t.Error("SudoCacheWorks = false for root, want true")
+	}
+}
+
 func countPriv(calls []string, substr string) int {
 	n := 0
 	for _, c := range calls {

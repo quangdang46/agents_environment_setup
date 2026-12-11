@@ -104,11 +104,20 @@ type summaryOutput struct {
 	// catalog is a different promise than one against the compiled-in
 	// copy, and the report says which.
 	CatalogSource string `json:"catalog_source,omitempty"`
+	// CatalogNote explains a catalog fallback, when one happened: the
+	// run installed from a substituted catalog, and the summary says
+	// so in machine-readable form as well as on stderr.
+	CatalogNote string `json:"catalog_note,omitempty"`
 	// ElapsedMs is the run's wall time in milliseconds.
 	ElapsedMs int64 `json:"elapsed_ms,omitempty"`
 	// PrivilegedCommands is every privileged command the run needed,
 	// in execution order, printed before any of them ran.
 	PrivilegedCommands []string `json:"privileged_commands,omitempty"`
+	// SudoNoCache reports that sudo accepted the password but does not
+	// cache credentials (timestamp_timeout=0), so privileged commands
+	// may have asked again during the run. The machine's policy, named
+	// rather than left for the user to infer from repeated prompts.
+	SudoNoCache bool `json:"sudo_no_cache,omitempty"`
 	// EnvLinked reports whether the shell rc now sources env.sh.
 	EnvLinked bool `json:"env_linked,omitempty"`
 	// ShellRC is the interactive rc file that was linked, when one was.
@@ -353,11 +362,13 @@ func runSetup(ctx context.Context, app *App, f *Flags, extra any, args []string)
 	sum := summarise(results)
 	sum.DryRun = f.DryRun
 	sum.CatalogSource = rc.CatalogSource
+	sum.CatalogNote = rc.CatalogNote
 	sum.ElapsedMs = time.Since(runStart).Milliseconds()
 	sum.LogPath = logPath
 	sum.Interrupted = interrupted
 	if batch != nil {
 		sum.PrivilegedCommands = batch.commands
+		sum.SudoNoCache = batch.noCredentialCache
 	}
 
 	// The smoke pass re-verifies every installed-or-present tool and prints
@@ -1147,8 +1158,11 @@ func writeToolConfigs(app *App, rc *runContext, results []toolResult) {
 		if !ok || (len(tool.Config) == 0 && len(tool.Settings) == 0) {
 			continue
 		}
-		// The source is beside tool.yaml: <category>/<name>/<file>.
-		srcDir := filepath.Join(app.CatalogRoot, tool.Category, tool.Name)
+		// The source is beside tool.yaml: <category>/<name>/<file>, under
+		// the root this run actually loaded the catalog from. Reading it
+		// from App.CatalogRoot — the test seam, empty in production —
+		// made every declared config "unreadable" outside tests (M6).
+		srcDir := filepath.Join(rc.CatalogRoot, tool.Category, tool.Name)
 		dstDir := filepath.Join(configDir, tool.Name)
 		for _, name := range tool.Config {
 			src := filepath.Join(srcDir, name)
@@ -1386,6 +1400,10 @@ func printSummary(app *App, sum summaryOutput) {
 	if sum.EnvPath != "" {
 		fmt.Fprintf(app.Out, "\nenvironment: %s\n", sum.EnvPath)
 		fmt.Fprintf(app.Out, "activate it with:  . %s\n", sum.EnvPath)
+	}
+
+	if sum.SudoNoCache {
+		fmt.Fprintf(app.Out, "\nnote: %s\n", sudoNoCacheWarning)
 	}
 
 	// A manual step is printed before the run exits, because exit 5 means

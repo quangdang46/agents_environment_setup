@@ -23,12 +23,12 @@ import (
 // is the only way to assert I14's ordering: the batch printed BEFORE
 // the first privileged process exists.
 type aptHarness struct {
-	app     *App
-	home    string
-	binDir  string
-	stdout  *bytes.Buffer
-	stderr  *bytes.Buffer
-	pkg     *installer.PackageInstaller
+	app    *App
+	home   string
+	binDir string
+	stdout *bytes.Buffer
+	stderr *bytes.Buffer
+	pkg    *installer.PackageInstaller
 
 	mu           sync.Mutex
 	privileged   []string
@@ -37,6 +37,10 @@ type aptHarness struct {
 	// refuseSudo makes every sudo invocation fail the way sudo does
 	// when it cannot authenticate.
 	refuseSudo bool
+	// noCache models sudoers timestamp_timeout=0: `sudo -v` accepts
+	// the password but the credential cache never sticks, so every
+	// `sudo -n true` fails.
+	noCache bool
 }
 
 func newAptHarness(t *testing.T, tools ...string) *aptHarness {
@@ -91,7 +95,9 @@ func newAptHarness(t *testing.T, tools ...string) *aptHarness {
 				return exec.Result{ExitCode: 1, Stderr: "sudo: a password is required"},
 					errors.New("sudo: a password is required")
 			case cmd == "sudo -v":
-				h.credsValid = true
+				if !h.noCache {
+					h.credsValid = true
+				}
 				return exec.Result{ExitCode: 0}, nil
 			}
 			if strings.Contains(cmd, "install -y") {
@@ -602,6 +608,58 @@ func TestSetupZshLoginShellFindsAes(t *testing.T) {
 	}
 	if got := freshLogin(t, home, zsh); got != aesPath {
 		t.Errorf("fresh zsh login shell found aes at %q, want %q", got, aesPath)
+	}
+}
+
+// timestamp_timeout=0 defeats sudo-once by the machine's own policy:
+// `sudo -v` succeeds and the next command asks again. The run must say
+// so — in the summary JSON and on stderr, with the remedy — instead of
+// letting repeated prompts contradict the one-password promise in
+// silence. aes reports the policy; it does not change sudoers.
+func TestSetupReportsSudoThatDoesNotCache(t *testing.T) {
+	h := newAptHarness(t, "fixjq")
+	h.noCache = true
+	tty, err := os.CreateTemp(t.TempDir(), "tty")
+	if err != nil {
+		t.Fatalf("tty: %v", err)
+	}
+	defer tty.Close()
+	h.app.TTYFile = tty
+
+	code, sum := h.run(t, "--yes", "--only", "fixjq")
+	if code != ExitOK {
+		t.Fatalf("exit = %d, want 0 (the fake sudo still runs commands)\nstderr:\n%s", code, h.stderr.String())
+	}
+	if sum == nil || !sum.SudoNoCache {
+		t.Fatalf("summary = %+v, want sudo_no_cache set", sum)
+	}
+	for _, want := range []string{"timestamp_timeout=0", "sudo visudo", "does not change sudoers"} {
+		if !strings.Contains(h.stderr.String(), want) {
+			t.Errorf("stderr does not mention %q:\n%s", want, h.stderr.String())
+		}
+	}
+}
+
+// The control case: a sudo whose cache sticks earns no warning. A
+// detector that fires on healthy machines teaches users to ignore it.
+func TestSetupSilentWhenSudoCaches(t *testing.T) {
+	h := newAptHarness(t, "fixjq")
+	tty, err := os.CreateTemp(t.TempDir(), "tty")
+	if err != nil {
+		t.Fatalf("tty: %v", err)
+	}
+	defer tty.Close()
+	h.app.TTYFile = tty
+
+	code, sum := h.run(t, "--yes", "--only", "fixjq")
+	if code != ExitOK {
+		t.Fatalf("exit = %d, want 0\nstderr:\n%s", code, h.stderr.String())
+	}
+	if sum == nil || sum.SudoNoCache {
+		t.Fatalf("summary = %+v, want sudo_no_cache unset on a caching sudo", sum)
+	}
+	if strings.Contains(h.stderr.String(), "timestamp_timeout") {
+		t.Errorf("healthy sudo drew the no-cache warning:\n%s", h.stderr.String())
 	}
 }
 

@@ -12,8 +12,9 @@
 #   3. downloads the aes binary from GitHub Releases and verifies its sha256
 #   4. places it at $AES_PREFIX/bin/aes atomically, keeping the old binary
 #      until the new one has proven it is aes at the requested version
-#   5. with --yes / --non-interactive, hands over to `aes setup` and then
-#      links the shell environment, so a new terminal just works
+#   5. with --yes / --non-interactive, hands over to `aes setup`, links
+#      the shell environment, and asserts the installed selection with
+#      scoped `aes verify` + `aes doctor`, so a new terminal just works
 #
 # All tool-installation logic lives in the Go binary. This script never
 # decides what to install; it only gets aes onto the machine safely and
@@ -484,6 +485,36 @@ run_setup() {
             log "aes: error: tools are installed, but linking the shell environment failed (exit $_env_rc)."
             log "Open a terminal and run: $DEST env --write --link-shell"
             _rc=6
+        fi
+    fi
+
+    # Phase 6: assert the selection just installed, scoped to it.
+    # Setup's own smoke ran inside the setup process; verify and doctor
+    # re-derive the answer in fresh processes against the linked
+    # environment, which is the claim "a new terminal works" rests on.
+    # The scope flags are the same ones setup received, so the assert
+    # covers exactly what was installed — no more, no less.
+    if [ "$_rc" = "0" ] && [ "$DRY_RUN" = "0" ]; then
+        step "verifying the installed selection"
+        _verify_rc=0
+        set -- verify
+        [ "$ALLOW_UNPROVEN" = "1" ] && set -- "$@" --allow-unproven
+        for _t in $ONLY_LIST; do set -- "$@" --only "$_t"; done
+        for _t in $EXCLUDE_LIST; do set -- "$@" --exclude "$_t"; done
+        HOME="$HOME_DIR" AES_HOME="$PREFIX" PATH="$BIN_DIR:$PATH" "$DEST" "$@" </dev/null || _verify_rc=$?
+        if [ "$_verify_rc" != "0" ]; then
+            log "aes: error: the installed selection did not verify (exit $_verify_rc). Run: $DEST doctor"
+            _rc=6
+        else
+            set -- doctor
+            [ "$ALLOW_UNPROVEN" = "1" ] && set -- "$@" --allow-unproven
+            for _t in $ONLY_LIST; do set -- "$@" --only "$_t"; done
+            for _t in $EXCLUDE_LIST; do set -- "$@" --exclude "$_t"; done
+            HOME="$HOME_DIR" AES_HOME="$PREFIX" PATH="$BIN_DIR:$PATH" "$DEST" "$@" </dev/null || _verify_rc=$?
+            if [ "$_verify_rc" != "0" ]; then
+                log "aes: error: doctor found problems with the installed selection (exit $_verify_rc)."
+                _rc=6
+            fi
         fi
     fi
 

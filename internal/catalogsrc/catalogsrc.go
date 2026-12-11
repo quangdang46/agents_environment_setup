@@ -605,21 +605,28 @@ func materialise(src func() (fs.FS, error), dir string) error {
 }
 
 // FindRepoRoot returns the aes source checkout's tools/ directory when aes
-// runs inside one, or "" when it does not. The candidate must actually carry
-// a tools/ catalog: any other Go module on the machine has a go.mod too,
-// and without the tools check an installed aes run inside a user's own Go
-// project would look for <project>/tools and fail as if the catalog were
-// corrupt.
+// runs inside one, or "" when it does not.
+//
+// The candidate must be aes's own module, not merely a Go project with a
+// tools/ directory. "go.mod + populated tools/" was the old test, and it
+// hijacked the catalog of any installed aes run inside a user's own Go
+// project that keeps helper programs under tools/ — a common layout —
+// failing as if the catalog were corrupt, or worse, loading the wrong
+// one. The module path is the identity a checkout cannot fake by
+// accident: it is the one line every aes checkout carries and no other
+// project does.
 func FindRepoRoot() string {
 	dir, err := os.Getwd()
 	if err != nil {
 		return ""
 	}
 	for {
-		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
-			tools := filepath.Join(dir, "tools")
-			if isPopulated(tools) {
-				return tools
+		if data, err := os.ReadFile(filepath.Join(dir, "go.mod")); err == nil {
+			if modulePathOf(data) == "github.com/"+DefaultRepo {
+				tools := filepath.Join(dir, "tools")
+				if isPopulated(tools) {
+					return tools
+				}
 			}
 			return ""
 		}
@@ -629,6 +636,19 @@ func FindRepoRoot() string {
 		}
 		dir = parent
 	}
+}
+
+// modulePathOf extracts the module path from go.mod contents, or "" when
+// there is no module line. Only the first field after "module" counts;
+// a trailing comment is not part of the path.
+func modulePathOf(goMod []byte) string {
+	for _, line := range strings.Split(string(goMod), "\n") {
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) >= 2 && fields[0] == "module" {
+			return fields[1]
+		}
+	}
+	return ""
 }
 
 // isPopulated reports whether a directory actually has entries.

@@ -38,7 +38,17 @@ type privilegeBatch struct {
 	// order, spelled with sudo: what the user is shown, what the JSON
 	// envelope carries, and what a human runs by hand if sudo cannot.
 	commands []string
+	// noCredentialCache records that sudo accepted the password but
+	// does not cache it (timestamp_timeout=0): the keepalive cannot
+	// hold, and privileged commands may ask again. The summary says
+	// so instead of letting the repeated prompts speak for themselves.
+	noCredentialCache bool
 }
+
+// sudoNoCacheWarning is the one wording for a sudo that does not cache
+// credentials, shared by the authorize-time warning and the summary so
+// the two cannot drift into different remedies.
+const sudoNoCacheWarning = "sudo on this machine does not cache credentials (timestamp_timeout=0), so privileged commands may ask for your password again despite the one-time check. To restore one-password runs, set timestamp_timeout in sudoers (sudo visudo); aes does not change sudoers."
 
 // buildPrivilegeBatch computes the batch from pre-verified actions.
 //
@@ -171,6 +181,16 @@ func authorizeBatch(ctx context.Context, app *App, f *Flags, batch *privilegeBat
 	}
 	if !established {
 		return noop
+	}
+
+	// Credentials established is not the same as credentials cached.
+	// Probe the cache the way the keepalive will: a `sudo -n true`
+	// that fails right after a successful `sudo -v` is
+	// timestamp_timeout=0, and the honest move is to say so now —
+	// before the preamble — not after the third surprise prompt.
+	if !pkg.SudoCacheWorks(ctx) {
+		batch.noCredentialCache = true
+		pr.Warn("%s", sudoNoCacheWarning)
 	}
 
 	pkg.Preauthorized = true

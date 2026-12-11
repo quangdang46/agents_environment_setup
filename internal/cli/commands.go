@@ -35,8 +35,18 @@ type listOutput struct {
 	// Catalog names the source the rows were resolved against, so a
 	// machine-parseable consumer can tell a fetched catalog from the
 	// compiled-in one without parsing prose.
-	Catalog string        `json:"catalog,omitempty"`
-	Error   *errorPayload `json:"error,omitempty"`
+	Catalog string `json:"catalog,omitempty"`
+	// CatalogNote explains a catalog fallback, when one happened. The
+	// note also goes to stderr; carrying it here means a machine
+	// consumer never has to parse prose to learn the catalog it got
+	// was not the catalog it asked for.
+	CatalogNote string `json:"catalog_note,omitempty"`
+	// Scoped reports that --only/--exclude (or positional names) narrowed
+	// the run to a selection. Scope names the tools actually verified,
+	// so a scoped exit 0 cannot be mistaken for a whole-catalog one.
+	Scoped bool          `json:"scoped,omitempty"`
+	Scope  []string      `json:"scope,omitempty"`
+	Error  *errorPayload `json:"error,omitempty"`
 }
 
 type toolReport struct {
@@ -140,6 +150,77 @@ func openState(app *App) (*state.Store, error) {
 	return state.Open(filepath.Join(app.Home, "state.json"))
 }
 
+// scopedTools resolves the tool set verify and doctor operate on.
+//
+// Three ways to name a scope, one meaning each:
+//
+//   - positional names: exactly those tools (the historical verify
+//     behaviour), minus any --exclude names;
+//   - --only/--exclude: the same selection setup resolves — named tools
+//     plus their dependencies, or the default set minus exclusions.
+//     Bootstrap phase 6 asserts exactly what the setup run installed,
+//     and the two must agree on what "the selection" is;
+//   - neither: the whole applicable catalog, unscoped.
+//
+// Naming a tool positionally AND with --only is a usage error: two
+// spellings of the scope in one invocation is how a CI gate ends up
+// asserting less than its author thinks. Excluding a positionally named
+// tool is the same contradiction setup rejects.
+func scopedTools(rc *runContext, args []string) ([]*manifest.Tool, bool, error) {
+	var only, exclude []string
+	if rc.Flags != nil {
+		only, exclude = rc.Flags.Only, rc.Flags.Exclude
+	}
+	if len(args) > 0 && len(only) > 0 {
+		return nil, false, usagef("tool names and --only both given; pick one way to name the scope")
+	}
+	if len(args) == 0 && len(only) == 0 && len(exclude) == 0 {
+		tools, err := applicable(rc.Catalog, rc.Host, nil)
+		return tools, false, err
+	}
+	if len(args) > 0 {
+		tools, err := applicable(rc.Catalog, rc.Host, args)
+		if err != nil {
+			return nil, false, err
+		}
+		excluded := make(map[string]bool, len(exclude))
+		for _, name := range exclude {
+			if _, ok := rc.Catalog.ByName(name); !ok {
+				return nil, false, usagef("no tool named %q", name)
+			}
+			excluded[name] = true
+		}
+		out := make([]*manifest.Tool, 0, len(tools))
+		for _, t := range tools {
+			if excluded[t.Name] {
+				return nil, false, usagef("tool %q is both named and excluded", t.Name)
+			}
+			out = append(out, t)
+		}
+		return out, true, nil
+	}
+	actions, err := rc.actions()
+	if err != nil {
+		return nil, false, err
+	}
+	out := make([]*manifest.Tool, 0, len(actions))
+	for _, a := range actions {
+		if t, ok := rc.Catalog.ByName(a.Tool); ok && rc.Host.Supports(t) {
+			out = append(out, t)
+		}
+	}
+	return out, true, nil
+}
+
+// toolNames names a resolved tool set for JSON scope reporting.
+func toolNames(tools []*manifest.Tool) []string {
+	names := make([]string, 0, len(tools))
+	for _, t := range tools {
+		names = append(names, t.Name)
+	}
+	return names
+}
+
 // applicable returns the tools that declare an install recipe for this host.
 //
 // Unsupported platform is a skip, not a failure (I12): the catalog is shared
@@ -188,7 +269,7 @@ func runList(ctx context.Context, app *App, f *Flags, extra any, args []string) 
 	}
 
 	if f.JSON {
-		return writeJSON(app.Out, listOutput{Tools: rows, Catalog: rc.CatalogSource})
+		return writeJSON(app.Out, listOutput{Tools: rows, Catalog: rc.CatalogSource, CatalogNote: rc.CatalogNote})
 	}
 	if len(rows) == 0 {
 		fmt.Fprintln(app.Out, "no tools apply to this platform")
@@ -237,7 +318,7 @@ func runVerify(ctx context.Context, app *App, f *Flags, extra any, args []string
 	if err != nil {
 		return err
 	}
-	tools, err := applicable(rc.Catalog, rc.Host, args)
+	tools, scoped, err := scopedTools(rc, args)
 	if err != nil {
 		return err
 	}
@@ -278,7 +359,10 @@ func runVerify(ctx context.Context, app *App, f *Flags, extra any, args []string
 	}
 
 	if f.JSON {
-		out := listOutput{Tools: rows, Catalog: rc.CatalogSource}
+		out := listOutput{Tools: rows, Catalog: rc.CatalogSource, CatalogNote: rc.CatalogNote, Scoped: scoped}
+		if scoped {
+			out.Scope = toolNames(tools)
+		}
 		if len(failure.Missing) > 0 || len(failure.Stale) > 0 {
 			// The error travels inside the document, not after it: stdout
 			// must stay a single parseable value, and a CI consumer needs
@@ -349,6 +433,11 @@ const (
 	// it as a warning so one flaky probe cannot block the run, and doctor is
 	// where it stays visible.
 	driftUnknown driftKind = "unknown"
+	// driftEnvNotLinked is env.sh written by aes but sourced by no shell
+	// startup file: every tool can verify while a new terminal finds
+	// none of them. An error, because "setup finished" is false in the
+	// only sense the user experiences.
+	driftEnvNotLinked driftKind = "env-not-linked"
 )
 
 // finding is one line of `aes doctor` output.
@@ -364,9 +453,14 @@ type finding struct {
 
 // doctorReport is the whole `aes doctor` result.
 type doctorReport struct {
-	Findings []finding     `json:"findings"`
-	OK       bool          `json:"ok"`
-	Error    *errorPayload `json:"error,omitempty"`
+	Findings []finding `json:"findings"`
+	OK       bool      `json:"ok"`
+	// Scoped/Scope mirror verify's: a scoped doctor asserts the health
+	// of one selection (bootstrap phase 6), and the envelope says so.
+	Scoped      bool          `json:"scoped,omitempty"`
+	Scope       []string      `json:"scope,omitempty"`
+	CatalogNote string        `json:"catalog_note,omitempty"`
+	Error       *errorPayload `json:"error,omitempty"`
 }
 
 func runDoctor(ctx context.Context, app *App, f *Flags, extra any, args []string) error {
@@ -379,7 +473,7 @@ func runDoctor(ctx context.Context, app *App, f *Flags, extra any, args []string
 		return err
 	}
 
-	rep := doctorReport{OK: true}
+	rep := doctorReport{OK: true, CatalogNote: rc.CatalogNote}
 	add := func(sev string, kind driftKind, tool, msg string) {
 		rep.Findings = append(rep.Findings, finding{Severity: sev, Kind: kind, Tool: tool, Message: msg})
 		if sev == "error" {
@@ -387,14 +481,23 @@ func runDoctor(ctx context.Context, app *App, f *Flags, extra any, args []string
 		}
 	}
 
-	// Doctor verifies the whole catalog, so it needs the same strategy
-	// directories on PATH that verify reconstructs — without them it reports
-	// go/npm/cargo tools as missing on a healthy machine, and its drift
-	// findings would be about doctor's own search path.
-	var supported []*manifest.Tool
-	for _, t := range rc.Catalog.All() {
-		if rc.Host.Supports(t) {
-			supported = append(supported, t)
+	// Doctor verifies the whole catalog by default, or one selection
+	// under --only/--exclude/names (bootstrap phase 6). Either way it
+	// needs the same strategy directories on PATH that verify
+	// reconstructs — without them it reports go/npm/cargo tools as
+	// missing on a healthy machine, and its drift findings would be
+	// about doctor's own search path.
+	supported, scoped, err := scopedTools(rc, args)
+	if err != nil {
+		return err
+	}
+	rep.Scoped = scoped
+	var scope map[string]bool
+	if scoped {
+		rep.Scope = toolNames(supported)
+		scope = make(map[string]bool, len(supported))
+		for _, name := range rep.Scope {
+			scope[name] = true
 		}
 	}
 	restores := binOnPathForStrategies(app, strategiesOf(rc, supported))
@@ -437,7 +540,7 @@ func runDoctor(ctx context.Context, app *App, f *Flags, extra any, args []string
 		}
 	}
 	addEnvFindings(app, rc, add)
-	addAliasFindings(app, rc, st, add)
+	addAliasFindings(app, rc, st, scope, add)
 
 	if f.JSON {
 		if !rep.OK {
@@ -496,6 +599,7 @@ func addEnvFindings(app *App, rc *runContext, add func(string, driftKind, string
 		add("warning", driftNone, "", fmt.Sprintf(
 			"PATH does not contain %s; run: aes env --write", binDir))
 	}
+	addEnvLinkFindings(app, add)
 
 	// A tool whose install strategy needs a package manager that is not here
 	// cannot be installed. Reporting it up front beats failing mid-setup.
@@ -508,6 +612,53 @@ func addEnvFindings(app *App, rc *runContext, add func(string, driftKind, string
 		}
 	}
 
+}
+
+// addEnvLinkFindings reports the gap between "env.sh is written" and "a
+// new terminal can find the tools": env.sh on disk with the aes
+// ownership header, but no shell startup file carrying the aes block.
+//
+// This is an error, not a warning. Every tool can verify while the
+// environment is unusable from a fresh shell, and setup's promise is
+// about the fresh shell. A partially linked pair (interactive rc
+// linked, login rc not) is a warning: one of the two shell shapes
+// works, and the remedy is the same command either way.
+func addEnvLinkFindings(app *App, add func(string, driftKind, string, string)) {
+	envPath := filepath.Join(app.Home, "env.sh")
+	data, err := os.ReadFile(envPath)
+	if err != nil {
+		// No env.sh: nothing was ever written, so there is no link to
+		// be missing. The PATH finding above covers the fresh machine.
+		return
+	}
+	if !strings.HasPrefix(string(data), envgen.Header) {
+		// Not ours. A foreign env.sh is the user's file; doctor does
+		// not grade it.
+		return
+	}
+	paths, err := shellRCPaths()
+	if err != nil {
+		add("warning", driftEnvNotLinked, "", fmt.Sprintf(
+			"%s is written but aes cannot tell which shell startup file to link (%v); source it by hand: . %s",
+			envPath, err, envPath))
+		return
+	}
+	linked := 0
+	for _, p := range paths {
+		if b, rerr := os.ReadFile(p); rerr == nil && bytesContain(b, shellBlockStart) {
+			linked++
+		}
+	}
+	switch {
+	case linked == 0:
+		add("error", driftEnvNotLinked, "", fmt.Sprintf(
+			"%s is written but no shell startup file sources it; a new terminal will not find aes tools. Run: aes env --write --link-shell",
+			envPath))
+	case linked < len(paths):
+		add("warning", driftEnvNotLinked, "", fmt.Sprintf(
+			"%s is linked from only some shell startup files; run: aes env --write --link-shell",
+			envPath))
+	}
 }
 
 // pathContains reports whether dir is an element of the PATH value.

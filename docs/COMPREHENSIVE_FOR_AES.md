@@ -943,13 +943,19 @@ The catalog has three possible origins, resolved once per invocation:
 | Source | Selected by | Content |
 |---|---|---|
 | `remote@<tag>` | default (`--remote`) | `catalog.tar.gz` from the latest release, sha256-verified against that release's `checksums.txt`, cached per tag under `~/.aes/catalog/` |
-| `checkout` | running inside the source tree | `tools/` of the working checkout — a `go.mod` alone is not enough; `tools/` must be populated |
+| `checkout` | running inside the source tree | `tools/` of the working checkout — the `go.mod` module path must be aes's own (`github.com/quangdang46/agents_environment_setup`) and `tools/` must be populated; any other Go project that happens to carry a `tools/` directory is not a checkout and must not hijack the catalog |
 | `embedded@<version>` | `--fixed`, `AES_CATALOG_SOURCE=embedded`, or every fallback | the catalog compiled into the binary, materialised under `~/.aes/share/<version>/tools` |
 
 Fallback order on any remote failure (network, missing asset, checksum
-mismatch): newest cached tag → embedded. A fallback is never silent: the
-note goes to stderr and the source is carried into `--json` output as
-`catalog` / `catalog_source`.
+mismatch): newest cached tag → embedded. A fetched catalog (remote or
+cache) that fails to *load* — a release newer than this binary's schema,
+a cache corrupted on disk — falls back to embedded the same way; one bad
+release must not take down every command. A checkout or override catalog
+that fails to load stays a hard error (exit 3): those are the developer's
+own manifests, and substituting the embedded catalog would hide the error
+being edited against. A fallback is never silent: the note goes to
+stderr and the source is carried into `--json` output as `catalog` /
+`catalog_source`, with the reason as `catalog_note`.
 
 `--dry-run` resolves the catalog but never persists a fetched one (I6); the
 bytes still go through checksum verification. The sandbox and the bootstrap
