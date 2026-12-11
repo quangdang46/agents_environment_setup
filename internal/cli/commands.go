@@ -629,6 +629,12 @@ func linkShellRC(app *App, envPath string) error {
 	return nil
 }
 
+// ErrUnsupportedShell marks the one shell-link failure that is not a
+// setup failure: aes cannot tell which rc file to use and refuses to
+// guess. The environment file still exists for the user to source by
+// hand, so callers warn rather than fail the run.
+var ErrUnsupportedShell = errors.New("unsupported shell")
+
 // shellRCPath returns the rc file for the user's login shell.
 func shellRCPath() (string, error) {
 	home, err := os.UserHomeDir()
@@ -644,7 +650,7 @@ func shellRCPath() (string, error) {
 	default:
 		// Refusing beats guessing: appending to the wrong rc breaks a shell
 		// the user did not ask us to touch.
-		return "", fmt.Errorf("aes: cannot tell which rc to use from SHELL=%q; supported: bash, zsh", shell)
+		return "", fmt.Errorf("aes: cannot tell which rc to use from SHELL=%q; supported: bash, zsh: %w", shell, ErrUnsupportedShell)
 	}
 }
 

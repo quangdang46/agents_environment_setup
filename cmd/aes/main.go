@@ -12,7 +12,10 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"sync/atomic"
+	"syscall"
 
 	aessetup "github.com/quangdang46/agents_environment_setup"
 	"github.com/quangdang46/agents_environment_setup/internal/catalog"
@@ -49,7 +52,35 @@ func main() {
 		},
 	}
 	cli.Version = version
-	app.RunTUI = func() error { return runTUI(context.Background(), app) }
+
+	// SIGINT/SIGTERM cancel the run context instead of killing the
+	// process outright. Setup checks the context between tools, saves
+	// the state it has already verified, prints a resume command, and
+	// exits 130/143 — an interrupted run is resumable, not a mystery.
+	// A second signal restores the default behaviour (the runtime
+	// exits immediately), which is the escape hatch a user mashing
+	// Ctrl-C is asking for.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var gotSignal atomic.Value // os.Signal
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		sig := <-sigCh
+		gotSignal.Store(sig)
+		cancel()
+		<-sigCh
+		signal.Reset(os.Interrupt, syscall.SIGTERM)
+	}()
+	app.Context = ctx
+	app.InterruptSignal = func() os.Signal {
+		if sig, ok := gotSignal.Load().(os.Signal); ok {
+			return sig
+		}
+		return nil
+	}
+
+	app.RunTUI = func() error { return runTUI(ctx, app) }
 
 	os.Exit(app.Run(os.Args[1:]))
 }

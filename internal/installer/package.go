@@ -1299,6 +1299,30 @@ func (p *PackageInstaller) AptWorkFor(ctx context.Context, a Action) (AptWork, e
 	return work, nil
 }
 
+// AptWorkPreview is AptWorkFor without the fetch: the same commands,
+// with the not-yet-fetched keyring files named as placeholders. It
+// exists for --dry-run, which must print the privileged commands a run
+// would execute without touching the network to learn them. The
+// destinations are real; only the temp sources are placeholders, and
+// nothing runs them.
+func (p *PackageInstaller) AptWorkPreview(ctx context.Context, a Action) AptWork {
+	install, _ := p.aptInstallCommand(ctx, a)
+	work := AptWork{Tool: a.Tool, InstallCommand: install}
+	src := a.Target.AptSource
+	if src == nil || strings.TrimSpace(src.KeyringURL) == "" {
+		return work
+	}
+	dir := p.KeyringsDir
+	if dir == "" {
+		dir = defaultKeyringsDir
+	}
+	work.SourceCommands = []string{
+		"install -D -m 644 <fetched-keyring> " + filepath.Join(dir, a.Tool+"-archive-keyring.gpg"),
+		"install -D -m 644 <fetched-source> /etc/apt/sources.list.d/" + a.Tool + ".list",
+	}
+	return work
+}
+
 // prepareAptSourceFiles fetches, verifies and dearmors a declared apt
 // source's keyring into a temp directory and renders its sources line
 // beside it. No system path is touched: the keyring apt will read does
