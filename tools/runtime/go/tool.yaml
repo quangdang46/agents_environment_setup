@@ -9,6 +9,15 @@ tested: true
 # "tested: true".
 tested_on:
   - linux/amd64
+provides:
+  - go
+  # gofmt ships in the same goroot/bin as go and half the Go workflow
+  # shells out to it, so a go install without gofmt is a broken toolchain
+  # verify should catch. It stays presence-only: measured 2026-12-11,
+  # `gofmt --version` exits 2 ("flag provided but not defined") and
+  # `gofmt -h` prints usage with no version number, so there is no probe
+  # output a version floor could honestly read.
+  - gofmt
 tags:
   - runtime
 verify:
