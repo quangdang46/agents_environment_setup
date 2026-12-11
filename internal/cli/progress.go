@@ -140,7 +140,7 @@ func runSmoke(ctx context.Context, app *App, rc *runContext, pr *progress.Printe
 		if !ok {
 			continue
 		}
-		res := verifier.VerifyIn(verifier.Target{Host: rc.Host, AESHome: app.Home}, tool)
+		res := verifier.VerifyIn(rc.target(), tool)
 		check := smokeCheck{Name: r.Name, OK: res.Status == verifier.StatusOK}
 		if check.OK {
 			check.Detail = displayVersion(res.Version)

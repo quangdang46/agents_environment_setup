@@ -1018,6 +1018,17 @@ bytes still go through checksum verification. The sandbox and the bootstrap
 test pin `AES_CATALOG_SOURCE=embedded` so they exercise the catalog compiled
 into the binary under test, not whatever the latest release carries.
 
+I6 covers the probes' side effects, not just aes's own writes: a version
+probe is an ordinary command, and ordinary commands create cache and state
+directories under HOME on mere invocation (`vault version` creates
+`~/.cache/snowflake`; measured 2026-12-11, retest round 3 D-1). A dry run
+therefore probes with HOME — and every XDG base directory — pointed at a
+private scratch directory (`MkdirTemp`, 0700, unpredictable name) that is
+removed when the verify returns. The scratch keeps the probe-environment
+security property intact: HOME is always set and names a directory no
+other local user can write to, so no manifest needs a world-writable
+fallback. Non-dry-run probes keep the user's real HOME.
+
 `catalog.tar.gz` deliberately does not match the `aes-*.tar.gz` asset
 pattern: `install.sh` discovers the binary version by matching asset names,
 and a catalog asset in that namespace would parse as a platform build.

@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/quangdang46/agents_environment_setup/internal/manifest"
 )
 
 // The contract: a version probe runs as an ordinary command on the user's
@@ -114,5 +116,97 @@ func TestProbeEnvPrependsTheBinDirExactlyOnce(t *testing.T) {
 	}
 	if !strings.HasSuffix(paths[0], "/usr/bin:/bin") {
 		t.Errorf("PATH = %q, want the machine's own entries preserved at the end", paths[0])
+	}
+}
+
+// A dry run promises to change nothing (I6), and a probe is an ordinary
+// command: `vault version` creates ~/.cache/snowflake on mere invocation,
+// which is the one HOME change retest round 3 measured in a dry run (D-1).
+// The fixture binary reproduces that shape. A DryRun verify must still
+// read the tool's real version — purity bought by not probing would make
+// the preview lie — while the write lands in the scratch HOME and is
+// removed with it. The non-dry-run arm proves the fixture really writes:
+// without it, a green dry-run arm could mean the script never ran.
+func TestDryRunProbeWritesStayOutOfHome(t *testing.T) {
+	// Not parallel: it sets HOME and PATH for the process.
+	base := t.TempDir()
+	home := filepath.Join(base, "home")
+	aesHome := filepath.Join(home, ".aes")
+	bin := filepath.Join(aesHome, "bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	script := "#!/bin/sh\nmkdir -p \"$HOME/.cache/snowflake\"\necho \"cachey 1.0.0\"\n"
+	if err := os.WriteFile(filepath.Join(bin, "cachey"), []byte(script), 0o755); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	tool := &manifest.Tool{
+		Name: "cachey",
+		Verify: &manifest.Verify{
+			Command: "cachey",
+			Version: &manifest.VersionCheck{
+				Command: "cachey --version",
+				Min:     manifest.Floor{Default: "1.0"},
+			},
+		},
+	}
+	snowflake := filepath.Join(home, ".cache", "snowflake")
+
+	dry := VerifyIn(Target{AESHome: aesHome, DryRun: true}, tool)
+	if dry.Status != StatusOK || dry.Version != "1.0.0" {
+		t.Fatalf("dry-run verify = %+v, want ok 1.0.0 — the probe must still run", dry)
+	}
+	if _, err := os.Stat(snowflake); !os.IsNotExist(err) {
+		t.Errorf("dry-run probe wrote into HOME: %s exists (stat err = %v)", snowflake, err)
+	}
+
+	live := VerifyIn(Target{AESHome: aesHome}, tool)
+	if live.Status != StatusOK {
+		t.Fatalf("live verify = %+v, want ok", live)
+	}
+	if _, err := os.Stat(snowflake); err != nil {
+		t.Errorf("fixture probe did not write under the real HOME (%v); the dry-run arm above proves nothing", err)
+	}
+}
+
+// The scratch HOME keeps the property the real-HOME rule protects: HOME
+// is always set, and it names a directory no other local user can write
+// to. An MkdirTemp directory is 0700 with an unpredictable name, so the
+// predictable-/tmp hazard (a pre-created $HOME/.local/lib/toon.sh) cannot
+// be planted inside it. XDG bases ride into the scratch too, so a tool
+// honouring XDG_CACHE_HOME cannot write around the redirect through a
+// user-set XDG variable.
+func TestProbeEnvScratchHomeIsPrivateAndComplete(t *testing.T) {
+	// Not parallel: it sets HOME for the process.
+	home := filepath.Join(t.TempDir(), "home")
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+
+	scratch, err := os.MkdirTemp("", "aes-probe-")
+	if err != nil {
+		t.Fatalf("scratch: %v", err)
+	}
+	defer os.RemoveAll(scratch)
+	info, err := os.Stat(scratch)
+	if err != nil {
+		t.Fatalf("stat scratch: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("scratch perm = %o, want 0700 — a probe HOME another user can write to reopens the toon.sh hazard", perm)
+	}
+
+	env := probeEnv(Target{AESHome: filepath.Join(home, ".aes"), DryRun: true, probeScratch: scratch})
+	for _, key := range []string{"HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME"} {
+		got, ok := lookupEnv(env, key)
+		if !ok {
+			t.Errorf("%s missing from the dry-run probe environment", key)
+			continue
+		}
+		if got != scratch && !strings.HasPrefix(got, scratch+string(os.PathSeparator)) {
+			t.Errorf("%s = %q, want inside the scratch %q", key, got, scratch)
+		}
 	}
 }

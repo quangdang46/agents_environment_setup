@@ -414,6 +414,39 @@ func TestSetupDryRunChangesNothing(t *testing.T) {
 	}
 }
 
+// D-1 (retest round 3): a dry run's probes are ordinary commands, and an
+// ordinary command may write cache/state directories into HOME on mere
+// invocation — `vault version` creates ~/.cache/snowflake, which is the
+// one change retest round 3 measured in an otherwise untouched HOME. The
+// fixture binary reproduces that shape: its version probe creates
+// $HOME/.cache/snowflake before printing. A dry run must leave the whole
+// HOME tree identical, empty directories included, while still reporting
+// the tool present — purity bought by not probing would be a plan that
+// lies about the machine.
+func TestSetupDryRunProbeWritesStayOutOfHome(t *testing.T) {
+	h := newSetupHarness(t, toolSpec{name: "cachey", category: "utility", provides: "cachey", minVersion: "1.0"})
+	script := "#!/bin/sh\nmkdir -p \"$HOME/.cache/snowflake\"\necho \"cachey 1.0.0\"\n"
+	if err := os.WriteFile(filepath.Join(h.binDir, "cachey"), []byte(script), 0o755); err != nil {
+		t.Fatalf("write fixture binary: %v", err)
+	}
+
+	before := treeSnapshot(t, filepath.Dir(h.home))
+	code, sum := h.run(t, "--only", "cachey", "--dry-run")
+	if code != ExitOK {
+		t.Fatalf("exit = %d, want 0\n%s", code, h.summaryText())
+	}
+	if sum == nil || len(sum.Results) != 1 || sum.Results[0].Status != "present" {
+		t.Fatalf("dry-run did not probe cachey as present: %+v", sum)
+	}
+	after := treeSnapshot(t, filepath.Dir(h.home))
+	if before != after {
+		t.Errorf("--dry-run probe changed HOME:\nbefore:\n%s\nafter:\n%s", before, after)
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(h.home), ".cache", "snowflake")); !os.IsNotExist(err) {
+		t.Errorf("probe cache directory reached HOME (stat err = %v)", err)
+	}
+}
+
 // Assertions 3 and 4: the resolved strategy is the one that runs, and a
 // passing verify is what writes state.
 func TestSetupInstallsAndRecords(t *testing.T) {

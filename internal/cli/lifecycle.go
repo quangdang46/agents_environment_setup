@@ -155,7 +155,7 @@ func runUninstall(ctx context.Context, app *App, f *Flags, extra any, args []str
 	}
 
 	// Verify before forgetting. This is the whole point of the ordering.
-	after := verifier.VerifyIn(verifier.Target{Host: rc.Host, AESHome: app.Home}, tool)
+	after := verifier.VerifyIn(rc.target(), tool)
 	if after.Status != verifier.StatusMissing {
 		// It claimed success but the binary is still there. Keep the state
 		// entry and report the disagreement rather than hiding it.
