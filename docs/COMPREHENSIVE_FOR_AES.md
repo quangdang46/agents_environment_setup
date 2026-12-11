@@ -691,7 +691,11 @@ type Result struct {
     Tool    string
     Status  Status
     Version string // raw, when detected
-    Path    string // resolved binary path
+    Path    string // resolved binary path — the one the verdict came from
+    ProbeFailed bool   // the version command ran and exited non-zero
+    ProbeError  string // why the probe produced no version, verbatim
+    ShadowedBy  string // same-named binary earlier on PATH that does not answer the probe
+    ShadowedProbeError string // why the shadowing binary's probe failed
 }
 
 func Verify(t *manifest.Tool) Result
@@ -758,6 +762,40 @@ with an optional `v` prefix. A malformed `min` fails catalog load.
 
 Comparison direction: `StatusStale` when extracted `< min`, `StatusOK` when `>= min`. A tool
 **newer** than the minimum is fine — AES never downgrades.
+
+### Name collisions on PATH
+
+Resolution order is where a machine can lie to the verifier. An unrelated binary that shares
+a tool's name and sits earlier on `PATH` wins the name, and its version probe fails — measured
+2026-12-11 with platform CLIs at `/opt/hatch/bin/vercel` and `/opt/hatch/bin/tailscale`, both
+exiting 2 on the probe. A verifier that stops at the first resolution reports the impostor's
+failure as the tool's verdict (`unknown`, probe failed), so setup's post-install verify rolls
+back a correct install on every run and the tool can never converge. This bites hardest for
+strategies whose binaries land outside `$AES_HOME/bin` — apt puts tailscale in `/usr/bin`,
+which PATH order can place after the impostor, and no destination directory exists to prepend.
+
+`Verify` therefore enumerates every same-named candidate in resolution order (`$AES_HOME/bin`
+first, then PATH). When the resolved binary is a **host** binary whose probe ran and exited
+non-zero, the verdict is taken from the first later candidate that answers the probe with a
+version; the impostor is named in `ShadowedBy` with its probe error, and `Path`/`Version`
+describe the binary that answered. Setup converges on that verdict; `doctor` reports the
+shadow as a warning naming both binaries and the remedy (remove the shadowing binary, or move
+its directory after the real one on PATH), because a shell that has not sourced `env.sh` still
+runs the impostor.
+
+The walk is deliberately narrow. It starts only on a probe that ran and exited non-zero from a
+binary outside `$AES_HOME/bin`:
+
+- an AES-installed binary whose probe fails is AES's own claim failing — never rescued by a
+  host copy, or state would record a success AES never produced;
+- a timeout is a slow binary, not an impostor;
+- a runtime refusal means the binary is the tool and the interpreter is too old;
+- a probe that exits 0 without printing a version means the probe or manifest is wrong, and
+  walking past it would mask the defect that shape exists to expose.
+
+A candidate rescues only by answering (exit 0 with a parseable version). When no candidate
+answers, the original verdict stands and `ShadowedBy` stays empty: shadowing is a claim about a
+second binary, and it is made only when that binary was actually read.
 
 ```go
 // internal/state/state.go

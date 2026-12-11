@@ -24,7 +24,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -87,6 +86,31 @@ type Result struct {
 	// into tables and JSON, and because the message is for a human reading a
 	// failure report — the error's type is not the interesting part.
 	ProbeError string
+	// ShadowedBy is the path of a same-named binary that PATH resolves
+	// before Path, whose version probe ran and exited non-zero, while the
+	// binary at Path answered the probe. Empty when nothing shadows the
+	// tool.
+	//
+	// Measured 2026-12-11: /opt/hatch/bin/vercel and /opt/hatch/bin/tailscale
+	// are platform CLIs that share names with catalog tools and exit 2 on
+	// the version probe. A verifier that stops at the first resolution
+	// reports the impostor's failure as the tool's verdict, so setup's
+	// post-install verify rolled back a correct apt install of tailscale on
+	// every run — the install could never converge, and the report said
+	// "unknown" without naming the binary responsible.
+	//
+	// When ShadowedBy is set, Path and Version describe the binary that
+	// answered, and the Status is that binary's verdict. The shadowing is
+	// still a fact about the machine — a shell that has not sourced
+	// ~/.aes/env.sh runs the impostor — so it is carried here for doctor to
+	// report, rather than being silently stepped over.
+	ShadowedBy string
+	// ShadowedProbeError is why the shadowing binary's probe failed,
+	// verbatim from the exec layer, in the same shape as ProbeError. The
+	// remedy differs by cause — a usage error means the binary is a
+	// different program, a permission error means it is a broken copy — and
+	// the reader cannot tell them apart from the path alone.
+	ShadowedProbeError string
 }
 
 // versionRe finds the first dotted-integer run in a line, plus any trailing
@@ -321,31 +345,122 @@ func LookPathFor(bin string) (string, error) {
 	return LookPathIn(Target{}, bin)
 }
 
-// LookPathIn is LookPathFor against a named machine: PATH first, then the bin
-// directory of the AES_HOME the caller says is in play.
+// LookPathIn is LookPathFor against a named machine: the AES bin directory
+// first, then PATH.
 func LookPathIn(tgt Target, bin string) (string, error) {
-	// The AES bin directory first, then PATH.
-	//
-	// It was the other way round, and the order is load-bearing. A developer
-	// with ripgrep 15 installed by aes at ~/.aes/bin/ripgrep and ripgrep 13 at
-	// /usr/bin/ripgrep got whichever came first on PATH — the old one. A tool
-	// below its floor then reads as stale, `aes setup` reinstalls it, and the
-	// next run reads the same old binary again. The install never converges.
-	//
-	// AES-first also matches what the user sees after `source ~/.aes/env.sh`,
-	// which prepends exactly this directory. In a shell that has sourced it the
-	// two orders agree; in one that has not, AES-first is the answer that
-	// describes the copy aes is responsible for.
-	if aesBin := tgt.binDir(); aesBin != "" {
-		cand := filepath.Join(aesBin, bin)
-		if st, err := os.Stat(cand); err == nil && !st.IsDir() && st.Mode()&0o111 != 0 {
-			return cand, nil
-		}
-	}
-	if p, err := exec.LookPath(bin); err == nil {
-		return p, nil
+	if cands := candidates(tgt, bin); len(cands) > 0 {
+		return cands[0], nil
 	}
 	return "", fmt.Errorf("verifier: %q is on neither PATH nor %s", bin, tgt.binDir())
+}
+
+// candidates is every executable named bin the machine offers, in resolution
+// order: the AES bin directory first, then each PATH directory in order.
+//
+// The AES bin directory first is load-bearing. A developer with ripgrep 15
+// installed by aes at ~/.aes/bin/ripgrep and ripgrep 13 at /usr/bin/ripgrep
+// got whichever came first on PATH — the old one. A tool below its floor
+// then reads as stale, `aes setup` reinstalls it, and the next run reads the
+// same old binary again. The install never converges.
+//
+// AES-first also matches what the user sees after `source ~/.aes/env.sh`,
+// which prepends exactly this directory. In a shell that has sourced it the
+// two orders agree; in one that has not, AES-first is the answer that
+// describes the copy aes is responsible for.
+//
+// The full list, not just the first hit, because resolution order is where
+// PATH shadowing lives: an unrelated binary earlier on PATH wins the name
+// while the tool itself sits later. Verify needs the later entries to tell
+// "the tool is broken" from "the name is taken" — see ShadowedBy.
+//
+// Duplicates are dropped by resolved path: the AES bin directory is usually
+// also a PATH entry (env.sh put it there), and probing the same file twice
+// would report one binary as shadowing itself.
+func candidates(tgt Target, bin string) []string {
+	var out []string
+	seen := map[string]bool{}
+	add := func(p string) {
+		if p == "" || !executableFile(p) {
+			return
+		}
+		key := p
+		if resolved, err := filepath.EvalSymlinks(p); err == nil {
+			key = resolved
+		}
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, p)
+	}
+	if aesBin := tgt.binDir(); aesBin != "" {
+		add(filepath.Join(aesBin, bin))
+	}
+	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
+		if dir == "" {
+			// An empty PATH element means the current directory to a shell,
+			// and exec.LookPath reads it the same way.
+			dir = "."
+		}
+		p := filepath.Join(dir, bin)
+		if !filepath.IsAbs(p) {
+			if abs, err := filepath.Abs(p); err == nil {
+				p = abs
+			}
+		}
+		add(p)
+	}
+	return out
+}
+
+// executableFile reports whether p is a file a shell could run: present, not
+// a directory, with an execute bit. It is the same test exec.LookPath makes
+// on Unix, spelled out because candidates enumerates directories LookPath
+// would stop at the first of.
+func executableFile(p string) bool {
+	st, err := os.Stat(p)
+	return err == nil && !st.IsDir() && st.Mode()&0o111 != 0
+}
+
+// pathUnderAESBin reports whether p is a binary AES installed into its own
+// bin directory. The distinction decides the shadowing walk: a probe failure
+// from an AES-installed binary is AES's own claim failing and must stand,
+// while a probe failure from a host binary may only mean the name is taken.
+func pathUnderAESBin(tgt Target, p string) bool {
+	binDir := tgt.binDir()
+	if binDir == "" || p == "" {
+		return false
+	}
+	if resolved, err := filepath.EvalSymlinks(binDir); err == nil {
+		binDir = resolved
+	}
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		p = resolved
+	}
+	rel, err := filepath.Rel(binDir, p)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// shadowWalkWarranted reports whether a failed primary probe may be a PATH
+// shadow rather than a broken tool, and therefore whether Verify should
+// probe the remaining same-named binaries.
+//
+// Only a probe that RAN and exited non-zero qualifies (ProbeFailed). The
+// other failure shapes must not start the walk:
+//
+//   - A timeout never sets ProbeFailed: a slow binary is not an impostor,
+//     and walking past it would verify against a stranger's copy while the
+//     real tool was merely slow (the pi lesson).
+//   - A runtime refusal never sets ProbeFailed: the binary is the tool and
+//     the interpreter is too old; another copy probes the same interpreter.
+//   - A probe that exits 0 without printing a version (the slb shape) means
+//     the probe or the manifest is wrong; walking past it would mask the
+//     defect that shape exists to expose.
+//   - An AES-bin binary is AES's own install; its failure is the verdict,
+//     and rescuing it with a host copy would record a success AES never
+//     produced.
+func shadowWalkWarranted(tgt Target, res Result) bool {
+	return res.ProbeFailed && res.Path != "" && !pathUnderAESBin(tgt, res.Path)
 }
 
 // AESBinDir is the directory AES installs its own binaries into, or "" when it
@@ -419,6 +534,53 @@ func probeEnv(tgt Target) []string {
 		env = append(env, "PATH="+dir)
 	}
 	return env
+}
+
+// probeCandidate runs a version probe so that the shell resolves the tool's
+// name to cand, by putting cand's directory first on the probe PATH.
+//
+// The probe is a shell command that names the tool (`vercel --version`), and
+// every version command in the catalog has that shape, so PATH order is what
+// selects the binary under test. Prepending the candidate's directory ahead
+// of the AES bin directory and the rest of PATH makes the probe answer about
+// that candidate and no other; the remainder of the environment is probeEnv,
+// unchanged, so the candidate gets the same HOME and PATH tail the primary
+// probe gets.
+func probeCandidate(ctx context.Context, tgt Target, command, cand string) (aesexec.Result, error) {
+	env := probeEnv(tgt)
+	dir := filepath.Dir(cand)
+	if old, ok := lookupEnv(env, "PATH"); ok {
+		env = setEnv(env, "PATH", dir+string(os.PathListSeparator)+old)
+	} else {
+		env = append(env, "PATH="+dir)
+	}
+	return aesexec.Run(ctx, command, aesexec.Options{
+		Timeout: aesexec.VerifyTimeout,
+		Env:     env,
+	})
+}
+
+// walkShadow probes the candidates after the PATH-resolved one and returns
+// the first that answers the probe with a version.
+//
+// A candidate rescues only by answering: exit 0 with a parseable version. A
+// candidate whose probe fails, times out, or prints no version is stepped
+// over without a verdict — it proves nothing about the tool, and stopping at
+// it would let a second impostor veto the real binary behind it. When no
+// candidate answers, the walk reports nothing and the primary verdict stands:
+// shadowing is a claim about a second binary, and it is only made when that
+// binary was actually read.
+func walkShadow(ctx context.Context, tgt Target, t *manifest.Tool, cands []string) (path, version string, ok bool) {
+	for _, cand := range cands[1:] {
+		run, err := probeCandidate(ctx, tgt, t.Verify.Version.Command, cand)
+		if err != nil {
+			continue
+		}
+		if v := ExtractVersion(run.Stdout); v != "" {
+			return cand, v, true
+		}
+	}
+	return "", "", false
 }
 
 // setEnv replaces key in env, or appends it when absent. The returned slice is
@@ -553,13 +715,18 @@ func verifyInner(ctx context.Context, tgt Target, t *manifest.Tool) (Result, err
 		return res, nil
 	}
 
+	// Presence is the first candidate resolving, exactly as before; the full
+	// candidate list for the primary binary is kept because the shadowing
+	// walk below needs the entries resolution order would have stepped over.
+	var primaryCands []string
 	for _, bin := range required {
-		path, err := lookPath(tgt, bin)
-		if err != nil {
+		cands := candidates(tgt, bin)
+		if len(cands) == 0 {
 			return res, nil
 		}
 		if res.Path == "" {
-			res.Path = path
+			res.Path = cands[0]
+			primaryCands = cands
 		}
 	}
 	res.Status = StatusOK
@@ -572,17 +739,15 @@ func verifyInner(ctx context.Context, tgt Target, t *manifest.Tool) (Result, err
 	// declared minimum that could not be checked is reported as unknown, never
 	// resolved into a verdict the machine does not support.
 	//
-	// The probe runs with the AES bin directory on PATH. A tool resolved out of
-	// ~/.aes/bin — which is where every strategy that writes its own binary puts
-	// it — was found by absolute path above, but the probe below is a shell
-	// command that names the tool, and `sh` resolves names against PATH. Without
-	// this the tool was present and found, and then its own version command
-	// could not be run, so it reported as unknown. That is the same
-	// missing-PATH assumption as lookPath, one layer later.
-	run, err := aesexec.Run(ctx, t.Verify.Version.Command, aesexec.Options{
-		Timeout: aesexec.VerifyTimeout,
-		Env:     probeEnv(tgt),
-	})
+	// The probe runs against the resolved candidate, with the AES bin
+	// directory on PATH. A tool resolved out of ~/.aes/bin — which is where
+	// every strategy that writes its own binary puts it — was found by
+	// absolute path above, but the probe below is a shell command that names
+	// the tool, and `sh` resolves names against PATH. Without this the tool
+	// was present and found, and then its own version command could not be
+	// run, so it reported as unknown. That is the same missing-PATH
+	// assumption as lookPath, one layer later.
+	run, err := probeCandidate(ctx, tgt, t.Verify.Version.Command, res.Path)
 	// The floor is the one for THIS platform. A tool declaring
 	// min: {darwin: 26, linux: 18} is satisfied by node 18 on linux; reading
 	// the scalar would report it stale, which is the node-18 failure that
@@ -626,6 +791,32 @@ func verifyInner(ctx context.Context, tgt Target, t *manifest.Tool) (Result, err
 		// broken" and "your environment will not run this binary", and only
 		// the refusal names the second.
 		res.ProbeError = probeErr
+		// PATH shadowing: the binary that failed may not be the tool at all,
+		// only an unrelated program that owns the name earlier on PATH. When
+		// the failure shape allows it (see shadowWalkWarranted), the verdict
+		// is taken from the first later binary that answers the probe, and
+		// the impostor is named in ShadowedBy. Without this, setup's
+		// post-install verify read the impostor, rolled back a correct
+		// install, and repeated that on every run.
+		if shadowWalkWarranted(tgt, res) {
+			if path, version, ok := walkShadow(ctx, tgt, t, primaryCands); ok {
+				res.ShadowedBy = res.Path
+				res.ShadowedProbeError = res.ProbeError
+				res.Path = path
+				res.Version = version
+				// The binary the verdict came from ran and answered, so
+				// nothing about it is broken: ProbeFailed must not survive
+				// the rescue, or setup would roll back the working install
+				// the walk just found.
+				res.ProbeFailed = false
+				res.ProbeError = ""
+				res.Status = StatusOK
+				if min != "" && CompareVersions(version, min) < 0 {
+					res.Status = StatusStale
+				}
+				return res, nil
+			}
+		}
 		if min != "" {
 			res.Status = StatusUnknown
 		}
