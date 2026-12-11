@@ -38,16 +38,27 @@ import (
 type Status string
 
 const (
-	// StatusOK means present, and at or above any declared minimum. It asserts
-	// nothing beyond that: a tool with no declared minimum verifies as OK on
-	// presence alone, because presence was the only claim being made.
+	// StatusOK means present, and — when the tool declares a version probe —
+	// the probe printed a version at or above any declared minimum. A tool
+	// that declares no version command at all (presence-only, e.g. srps
+	// whose binary has no version flag) verifies as OK on presence alone,
+	// because presence was the only claim being made. A tool that DOES
+	// declare a probe does not get that pass: see StatusUnknown.
 	StatusOK Status = "ok"
 	// StatusMissing means a declared binary does not resolve on PATH.
 	StatusMissing Status = "missing"
 	// StatusStale means present but below the declared minimum.
 	StatusStale Status = "stale"
-	// StatusUnknown means present, with a minimum declared, but the version
-	// could not be read — the version command failed, or printed no digits.
+	// StatusUnknown means present, with a version probe declared, but the
+	// version could not be read — the version command failed, or exited 0
+	// having printed no version on either stream. This holds whether or
+	// not a minimum is declared: a probe that ran and produced no version
+	// is a broken probe (or a broken tool), and reporting OK would record
+	// an "installed" state with an empty version that no later run could
+	// distinguish from a verified one (the R7 shape: a tool recorded
+	// installed with version "" while its probe never proved anything).
+	// Only a tool with no version command declared at all is exempt —
+	// there, presence is the whole claim.
 	//
 	// This is deliberately not StatusOK and not StatusStale. Calling it OK
 	// claims the tool meets a minimum nobody checked, and calling it Stale
@@ -576,11 +587,30 @@ func walkShadow(ctx context.Context, tgt Target, t *manifest.Tool, cands []strin
 		if err != nil {
 			continue
 		}
-		if v := ExtractVersion(run.Stdout); v != "" {
+		if v := extractFromRun(run); v != "" {
 			return cand, v, true
 		}
 	}
 	return "", "", false
+}
+
+// extractFromRun reads a version out of a completed probe run: stdout
+// first, then stderr.
+//
+// Stderr is not a fallback of desperation — some tools print their version
+// there by design (the java shape: `java -version` writes to stderr and
+// exits 0). Reading stdout alone reported such a tool unknown forever:
+// installed, working, and reinstalled on every run because its version
+// could never be read (M9). Stdout still wins when both carry digits,
+// because a tool that prints its version on stdout and a warning on stderr
+// must not be reported at the warning's number. The order is the same one
+// the shadow walk uses, so the primary probe and a rescuing candidate are
+// judged by one rule, not two that can drift.
+func extractFromRun(run aesexec.Result) string {
+	if v := ExtractVersion(run.Stdout); v != "" {
+		return v
+	}
+	return ExtractVersion(run.Stderr)
 }
 
 // setEnv replaces key in env, or appends it when absent. The returned slice is
@@ -817,19 +847,25 @@ func verifyInner(ctx context.Context, tgt Target, t *manifest.Tool) (Result, err
 				return res, nil
 			}
 		}
-		if min != "" {
-			res.Status = StatusUnknown
-		}
+		// The probe was declared and it did not produce a version, so the
+		// verdict is unknown whether or not a floor was declared. The
+		// earlier shape returned OK when min was empty, which recorded a
+		// tool "installed" with version "" on the strength of a probe
+		// that had just failed (R7) — a success no evidence supported,
+		// and one a later run could not tell from a verified install.
+		res.Status = StatusUnknown
 		return res, nil
 	}
-	res.Version = ExtractVersion(run.Stdout)
+	res.Version = extractFromRun(run)
 	switch {
-	case min == "":
-		// Presence was the only claim, and it held.
-		return res, nil
 	case res.Version == "":
+		// The probe exited 0 and printed no version on either stream:
+		// the slb shape (a wrong flag spelling that errors yet exits 0),
+		// or a tool whose version format the parser cannot read. Either
+		// way the declared probe proved nothing, so OK would be a claim
+		// nobody checked — unknown regardless of any floor.
 		res.Status = StatusUnknown
-	case CompareVersions(res.Version, min) < 0:
+	case min != "" && CompareVersions(res.Version, min) < 0:
 		res.Status = StatusStale
 	}
 	return res, nil
