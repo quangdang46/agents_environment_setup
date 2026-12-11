@@ -127,7 +127,15 @@ func buildPrivilegeBatch(ctx context.Context, app *App, rc *runContext, store *s
 func batchCommands(batch *privilegeBatch) []string {
 	var out []string
 	if batch.repairDpkg {
-		out = append(out, "sudo env DEBIAN_FRONTEND=noninteractive dpkg --configure -a")
+		// The repair sequence comes from the installer, the one
+		// place that decides what repairing dpkg runs: the printed
+		// batch must name every command the preamble may execute
+		// (the configure step, and the --fix-broken step it falls
+		// through to), or a privileged command would run that the
+		// user was never shown.
+		for _, c := range installer.DpkgRepairCommands() {
+			out = append(out, "sudo "+c)
+		}
 	}
 	needsUpdate := len(batch.works) > 0
 	for _, w := range batch.works {

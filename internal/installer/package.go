@@ -262,12 +262,52 @@ func (p *PackageInstaller) detail(format string, args ...any) {
 	fmt.Fprintf(p.out(), "    → "+format+"\n", args...)
 }
 
+// aptTimeoutFor is the deadline for one apt command that names nPkgs
+// packages: 30 minutes for the first, 5 more per additional package,
+// capped at 90 minutes.
+//
+// The numbers are measured, not guessed (real clean-machine run,
+// 2026-12-11). The old shared 10-minute deadline killed `apt-get
+// install npm` mid-unpack — npm on noble unpacks hundreds of node-*
+// packages over a slow mirror — and the kill left dpkg interrupted,
+// which then failed every later apt tool in the run and every rerun.
+// The slowest successful apt installs measured were ~170s (tailscale,
+// including its index refresh) and 163s (vault). 30 minutes is ~3x the
+// old ceiling that proved too small and ~10x the slowest measured
+// success, so a healthy install finishes far inside it while a truly
+// hung apt still cannot hang aes forever. The per-package growth
+// covers multi-package reinstalls (owner + named package), and the
+// 90-minute cap keeps the worst case bounded.
+func aptTimeoutFor(nPkgs int) time.Duration {
+	if nPkgs < 1 {
+		nPkgs = 1
+	}
+	d := 30*time.Minute + 5*time.Minute*time.Duration(nPkgs-1)
+	if d > 90*time.Minute {
+		d = 90 * time.Minute
+	}
+	return d
+}
+
+// aptBaseTimeout is the deadline for apt commands that name no
+// package set of their own: the index refresh and the dpkg repair
+// steps.
+const aptBaseTimeout = 30 * time.Minute
+
 func (p *PackageInstaller) unprivileged() func(context.Context, string) (exec.Result, error) {
+	return p.unprivilegedT(defaultPrivilegeTimeout)
+}
+
+// unprivilegedT is unprivileged with a caller-chosen deadline. The
+// timeout reaches only the default runner, through exec.Options: an
+// injected RunUnprivileged still receives just the command, exactly
+// as before, so tests assert on commands rather than deadlines.
+func (p *PackageInstaller) unprivilegedT(timeout time.Duration) func(context.Context, string) (exec.Result, error) {
 	if p.RunUnprivileged != nil {
 		return p.RunUnprivileged
 	}
 	return func(ctx context.Context, cmd string) (exec.Result, error) {
-		return exec.Run(ctx, cmd, exec.Options{Timeout: defaultPrivilegeTimeout})
+		return exec.Run(ctx, cmd, exec.Options{Timeout: timeout})
 	}
 }
 
@@ -284,13 +324,25 @@ func (p *PackageInstaller) unprivileged() func(context.Context, string) (exec.Re
 // injection: these tests are about the installer's DECISIONS, and exec has its
 // own tests for what RunAuthorized does once given a decision.
 func (p *PackageInstaller) privileged() func(context.Context, string, exec.Authorization) (exec.Result, error) {
+	return p.privilegedT(defaultPrivilegeTimeout)
+}
+
+// privilegedT is privileged with a caller-chosen deadline, for the
+// apt commands whose measured duration outgrew the shared default
+// (see aptTimeoutFor). As with unprivilegedT, an injected
+// RunPrivileged receives the command unchanged; the deadline applies
+// only through the default runner's exec.Options. The sudo
+// credential paths (sudo -v, SudoValid, the keepalive) deliberately
+// stay on privileged() and its default deadline: proving a password
+// is not an install and must not inherit an install-sized budget.
+func (p *PackageInstaller) privilegedT(timeout time.Duration) func(context.Context, string, exec.Authorization) (exec.Result, error) {
 	if p.RunPrivileged != nil {
 		return func(ctx context.Context, cmd string, _ exec.Authorization) (exec.Result, error) {
 			return p.RunPrivileged(ctx, cmd)
 		}
 	}
 	return func(ctx context.Context, cmd string, auth exec.Authorization) (exec.Result, error) {
-		return exec.RunAuthorized(ctx, cmd, exec.Options{Timeout: defaultPrivilegeTimeout}, auth)
+		return exec.RunAuthorized(ctx, cmd, exec.Options{Timeout: timeout}, auth)
 	}
 }
 
@@ -464,8 +516,29 @@ func (p *PackageInstaller) Install(ctx context.Context, a Action) error {
 		if a.Force {
 			verb = "reinstall"
 		}
-		_, err := p.unprivileged()(ctx, "brew "+verb+" "+pkg)
-		return err
+		// A transient brew failure (a network hiccup, another brew
+		// process holding its lock) retries once, the same courtesy
+		// the apt path already extends: before this, only
+		// github-release downloads and apt installs retried, so one
+		// dropped connection failed a brew tool for the whole run.
+		// The classifier is aptTransientOutput over the command's
+		// output plus the error text, not IsTransient(err) alone:
+		// the error a failed brew returns is an opaque exit code,
+		// and the words that mark the failure transient ("connection
+		// reset", "could not resolve") live in brew's own output.
+		// The needles are generic network/lock phrases brew emits
+		// too; brew's lock wording gets one local addition.
+		for attempt := 0; ; attempt++ {
+			res, err := p.unprivileged()(ctx, "brew "+verb+" "+pkg)
+			if err == nil {
+				return nil
+			}
+			if attempt == 0 && brewTransientOutput(res.Stdout+"\n"+res.Stderr+"\n"+err.Error()) {
+				p.detail("brew %s of %s failed transiently; retrying once", verb, a.Tool)
+				continue
+			}
+			return err
+		}
 	case manifest.ManagerApt:
 		return p.installApt(ctx, a)
 	default:
@@ -474,6 +547,19 @@ func (p *PackageInstaller) Install(ctx context.Context, a Action) error {
 		return fmt.Errorf("install %s: unknown package manager %q (valid: %s, %s)",
 			a.Tool, a.Target.Manager, manifest.ManagerBrew, manifest.ManagerApt)
 	}
+}
+
+// brewTransientOutput reports whether a failed brew command's output
+// describes a transient failure. It reuses the apt needle list — the
+// network phrases are the same words — and adds brew's own lock
+// message, which no apt output contains.
+func brewTransientOutput(out string) bool {
+	if aptTransientOutput(out) {
+		return true
+	}
+	lower := strings.ToLower(out)
+	return strings.Contains(lower, "another active homebrew process") ||
+		strings.Contains(lower, "already in progress")
 }
 
 // installApt implements the privilege model for apt.
@@ -586,13 +672,27 @@ func (p *PackageInstaller) installApt(ctx context.Context, a Action) error {
 			return err
 		}
 		// The transient retry applies here too: a mirror hiccup does
-		// not care whether the process is root.
-		for attempt := 0; ; attempt++ {
-			res, err := p.unprivileged()(ctx, base)
+		// not care whether the process is root. Neither does the
+		// repair+retry: a deadline kill mid-unpack interrupts dpkg
+		// whoever ran apt, and the repair runs through the same
+		// privileged step (unprivileged as root) as everywhere else.
+		transientRetried := false
+		repairRetried := false
+		for {
+			res, err := p.unprivilegedT(work.timeout())(ctx, base)
 			if err == nil {
 				return nil
 			}
-			if attempt == 0 && aptTransientOutput(res.Stdout+"\n"+res.Stderr) {
+			if !repairRetried && needsDpkgRepair(err, res) {
+				repairRetried = true
+				p.detail("apt install of %s left or found interrupted dpkg state; repairing and retrying once", a.Tool)
+				if rerr := p.RepairDpkg(ctx, manual); rerr != nil {
+					return fmt.Errorf("install %s: %w%s (dpkg repair also failed: %v)", a.Tool, err, aptFailureDetail(res), rerr)
+				}
+				continue
+			}
+			if !transientRetried && aptTransientOutput(res.Stdout+"\n"+res.Stderr) {
+				transientRetried = true
 				p.detail("apt install of %s failed transiently; retrying once", a.Tool)
 				continue
 			}
@@ -614,7 +714,7 @@ func (p *PackageInstaller) installApt(ctx context.Context, a Action) error {
 		if err := p.EnsureAptUpdate(ctx, manual); err != nil {
 			return p.printManualOnPrivilege(a.Tool, manual, err)
 		}
-		return p.runApt(ctx, a.Tool, p.sudoPrefix()+base, manual, p.sudoAuth("apt install"))
+		return p.runApt(ctx, a.Tool, p.sudoPrefix()+base, manual, p.sudoAuth("apt install"), work.timeout())
 	}
 
 	// Interactive or --yes. Print first — the user sees the exact commands
@@ -638,17 +738,22 @@ func (p *PackageInstaller) installApt(ctx context.Context, a Action) error {
 	}
 	// Reached only because the commands were printed and then agreed to,
 	// which is the whole content of Confirmed.
-	return p.runApt(ctx, a.Tool, "sudo "+base, manual, p.sudoAuth("apt install (confirmed by the user)"))
+	return p.runApt(ctx, a.Tool, "sudo "+base, manual, p.sudoAuth("apt install (confirmed by the user)"), work.timeout())
 }
 
-// aptInstallCommand builds the apt install command for an action, and the
-// set of packages that own the tool's binary (the archive-restore set).
+// aptInstallCommand builds the apt install command for an action, the
+// set of packages that own the tool's binary (the archive-restore
+// set), and the deadline the install runs under.
 //
 // The command carries the environment pin and the lock timeout on every
 // invocation: a one-command run cannot answer debconf dialogs, and a
 // lock held by unattended-upgrades for a minute is a busy machine, not a
 // broken one.
-func (p *PackageInstaller) aptInstallCommand(ctx context.Context, a Action) (string, []string) {
+//
+// The deadline is computed here, from the same package list the
+// command names, so the timeout and the command cannot disagree
+// about how much work the install is (see aptTimeoutFor).
+func (p *PackageInstaller) aptInstallCommand(ctx context.Context, a Action) (string, []string, time.Duration) {
 	pkg := a.Target.Package
 	base := aptEnvPrefix + "apt-get " + aptLockOption + " install -y"
 	// pkgs is every package the command names, in the order it names them:
@@ -698,7 +803,7 @@ func (p *PackageInstaller) aptInstallCommand(ctx context.Context, a Action) (str
 	}
 	pkgs = append(pkgs, pkg)
 	base += " " + strings.Join(pkgs, " ")
-	return base, owners
+	return base, owners, aptTimeoutFor(len(pkgs))
 }
 
 // aptUpdateCommand is the one index refresh a run performs.
@@ -711,6 +816,68 @@ func aptUpdateCommand() string {
 // an interrupted earlier transaction otherwise makes every subsequent
 // install fail with dpkg's complaint about a package aes never touched.
 const dpkgRepairCommand = "env DEBIAN_FRONTEND=noninteractive dpkg --configure -a"
+
+// dpkgFixBrokenCommand is the second half of the repair: configure
+// alone cannot always finish — a package left with unmet dependencies
+// by an interrupted transaction needs apt to resolve them, which is
+// what --fix-broken does. It carries the same environment pin and
+// lock timeout as every other apt command aes runs.
+const dpkgFixBrokenCommand = aptEnvPrefix + "apt-get " + aptLockOption + " install -y --fix-broken"
+
+// DpkgRepairCommands is the full dpkg repair sequence, in execution
+// order, spelled without sudo: configure everything half-configured,
+// then let apt fix whatever dependency state remains.
+//
+// It is exported so the CLI's privilege batch prints exactly the
+// commands RepairDpkg may run, from this one source. A batch that
+// printed only the configure step would leave the fix-broken step
+// running unprinted — and no privileged command runs before it has
+// been printed (I14). The second command runs only when the first
+// fails or still reports broken state; printing both is what makes
+// running either of them authorized.
+func DpkgRepairCommands() []string {
+	return []string{dpkgRepairCommand, dpkgFixBrokenCommand}
+}
+
+// dpkgInterruptedNeedles are output fragments that mark dpkg state as
+// interrupted or half-configured: the state an apt process killed
+// mid-transaction leaves behind, and the state in which every later
+// apt command fails until someone repairs it. The phrases are
+// dpkg's and apt's own, matched case-insensitively.
+var dpkgInterruptedNeedles = []string{
+	"was interrupted",
+	"must manually run",
+	"dpkg --configure -a",
+	"half-configured",
+	"is not configured yet",
+}
+
+// dpkgInterruptedOutput reports whether output describes interrupted
+// or half-configured dpkg state.
+func dpkgInterruptedOutput(out string) bool {
+	lower := strings.ToLower(out)
+	for _, n := range dpkgInterruptedNeedles {
+		if strings.Contains(lower, n) {
+			return true
+		}
+	}
+	return false
+}
+
+// needsDpkgRepair reports whether a failed apt command left (or
+// found) dpkg state that must be repaired before the command can
+// succeed: the command was killed by its deadline — which can land
+// mid-unpack, exactly how the state is created — or its output
+// carries dpkg's interrupted/half-configured diagnosis.
+func needsDpkgRepair(err error, res exec.Result) bool {
+	if errors.Is(err, exec.ErrTimeout) {
+		return true
+	}
+	if dpkgInterruptedOutput(res.Stdout + "\n" + res.Stderr) {
+		return true
+	}
+	return err != nil && dpkgInterruptedOutput(err.Error())
+}
 
 // manualAptCommand joins the privileged steps for one tool into the
 // single command sequence a human runs by hand: source writes, the
@@ -745,10 +912,18 @@ func (p *PackageInstaller) printManualOnPrivilege(tool, manual string, err error
 // privileged runner otherwise. manual names the full hand-run sequence
 // for a PrivilegeError.
 func (p *PackageInstaller) runPrivilegedStep(ctx context.Context, cmd, manual string) (exec.Result, error) {
+	return p.runPrivilegedStepT(ctx, cmd, manual, defaultPrivilegeTimeout)
+}
+
+// runPrivilegedStepT is runPrivilegedStep with a caller-chosen
+// deadline, for the apt steps that carry the apt timeout (the index
+// refresh and the repair sequence). Root still runs unprivileged —
+// the deadline changes, the privilege decision does not.
+func (p *PackageInstaller) runPrivilegedStepT(ctx context.Context, cmd, manual string, timeout time.Duration) (exec.Result, error) {
 	if p.root() {
-		return p.unprivileged()(ctx, cmd)
+		return p.unprivilegedT(timeout)(ctx, cmd)
 	}
-	res, err := p.privileged()(ctx, p.sudoPrefix()+cmd, p.sudoAuth("apt privileged step"))
+	res, err := p.privilegedT(timeout)(ctx, p.sudoPrefix()+cmd, p.sudoAuth("apt privileged step"))
 	if err != nil && (sudoRefused(res) || sudoRefusedText(err.Error())) {
 		return res, &exec.PrivilegeError{Command: manual, NonInteractive: p.mode() == ModeNonInteractive}
 	}
@@ -795,15 +970,16 @@ func (p *PackageInstaller) EnsureAptUpdate(ctx context.Context, manual string) e
 	cmd := aptUpdateCommand()
 	var res exec.Result
 	var err error
-	for attempt, delay := range aptRetryDelays {
-		if delay > 0 {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(delay):
-			}
-		}
-		res, err = p.runPrivilegedStep(ctx, cmd, manual)
+	// Two independent retry paths, each bounded: the transient
+	// schedule (a mirror hiccup) and one repair+retry when the
+	// failure says dpkg is interrupted. The repair path is not a
+	// longer transient retry — repeating the refresh against a
+	// broken dpkg state fails identically until the state is
+	// repaired, so the repair has to happen between the attempts.
+	repaired := false
+	transientAttempt := 0
+	for {
+		res, err = p.runPrivilegedStepT(ctx, cmd, manual, aptBaseTimeout)
 		if err == nil {
 			p.aptUpdated = true
 			return nil
@@ -811,32 +987,91 @@ func (p *PackageInstaller) EnsureAptUpdate(ctx context.Context, manual string) e
 		if _, ok := err.(*exec.PrivilegeError); ok {
 			return err
 		}
-		if !aptTransientOutput(res.Stdout+"\n"+res.Stderr) || attempt == len(aptRetryDelays)-1 {
-			break
+		if !repaired && needsDpkgRepair(err, res) {
+			repaired = true
+			p.detail("apt-get update found interrupted dpkg state; repairing and retrying once")
+			if rerr := p.RepairDpkg(ctx, manual); rerr != nil {
+				if _, ok := rerr.(*exec.PrivilegeError); ok {
+					return rerr
+				}
+				return fmt.Errorf("apt-get update: %w%s (dpkg repair also failed: %v)", err, aptFailureDetail(res), rerr)
+			}
+			continue
 		}
-		p.detail("apt-get update failed transiently; retrying")
+		if aptTransientOutput(res.Stdout+"\n"+res.Stderr) && transientAttempt < len(aptRetryDelays)-1 {
+			transientAttempt++
+			p.detail("apt-get update failed transiently; retrying")
+			if delay := aptRetryDelays[transientAttempt]; delay > 0 {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(delay):
+				}
+			}
+			continue
+		}
+		break
 	}
 	return fmt.Errorf("apt-get update: %w%s", err, aptFailureDetail(res))
 }
 
-// DpkgNeedsRepair reports whether `dpkg --audit` finds half-configured
-// state. The audit itself needs no privilege.
+// DpkgNeedsRepair reports whether dpkg is carrying half-configured
+// or interrupted state that a repair must finish before installs
+// can proceed. The audit itself needs no privilege.
+//
+// An audit that ERRORS is evidence too, not a clean bill: on a
+// machine whose dpkg was interrupted, `dpkg --audit` itself can fail
+// while printing the interrupted diagnosis, and reading that error
+// as "no repair needed" is how a rerun walked straight back into
+// the same cascade. So the audit's output and error text are checked
+// for the interrupted markers as well as its stdout.
 func (p *PackageInstaller) DpkgNeedsRepair(ctx context.Context) bool {
 	res, err := p.unprivileged()(ctx, "dpkg --audit")
-	if err != nil {
-		return false
+	if strings.TrimSpace(res.Stdout) != "" {
+		return true
 	}
-	return strings.TrimSpace(res.Stdout) != ""
+	if dpkgInterruptedOutput(res.Stdout + "\n" + res.Stderr) {
+		return true
+	}
+	return err != nil && dpkgInterruptedOutput(err.Error())
 }
 
-// RepairDpkg runs the dpkg repair step as a privileged command.
+// RepairDpkg runs the dpkg repair sequence (see DpkgRepairCommands)
+// as privileged commands: configure everything half-configured, and
+// when that fails or still reports broken state, let apt fix the
+// remaining dependency state with --fix-broken.
+//
+// Configure alone is not always the whole repair: an interrupted
+// transaction can leave a package whose dependencies were never
+// satisfied, and `dpkg --configure -a` reports that package and
+// stops. --fix-broken is apt's own resolver for exactly that state.
+// Running it only when configure did not finish cleanly keeps the
+// common case — a plain half-configured package — to the one
+// command that fixes it.
 func (p *PackageInstaller) RepairDpkg(ctx context.Context, manual string) error {
-	res, err := p.runPrivilegedStep(ctx, dpkgRepairCommand, manual)
+	cmds := DpkgRepairCommands()
+	res, err := p.runPrivilegedStepT(ctx, cmds[0], manual, aptBaseTimeout)
 	if err != nil {
 		if _, ok := err.(*exec.PrivilegeError); ok {
 			return err
 		}
-		return fmt.Errorf("dpkg --configure -a: %w%s", err, aptFailureDetail(res))
+	} else if !dpkgInterruptedOutput(res.Stdout + "\n" + res.Stderr) {
+		return nil
+	}
+	// Configure failed, or succeeded while still reporting broken
+	// state: finish the repair with apt's resolver.
+	configureErr := err
+	configureDetail := aptFailureDetail(res)
+	res, err = p.runPrivilegedStepT(ctx, cmds[1], manual, aptBaseTimeout)
+	if err != nil {
+		if _, ok := err.(*exec.PrivilegeError); ok {
+			return err
+		}
+		if configureErr != nil {
+			return fmt.Errorf("dpkg --configure -a: %w%s; apt-get install --fix-broken: %v%s",
+				configureErr, configureDetail, err, aptFailureDetail(res))
+		}
+		return fmt.Errorf("apt-get install --fix-broken: %w%s", err, aptFailureDetail(res))
 	}
 	return nil
 }
@@ -852,10 +1087,29 @@ func (p *PackageInstaller) RepairDpkg(ctx context.Context, manual string) error 
 // real error behind a privilege story.
 //
 // A transient failure (lock contention, a network hiccup) retries once
-// here; the CLI's deferred end-of-run pass is the longer retry.
-func (p *PackageInstaller) runApt(ctx context.Context, tool, cmd, manual string, auth exec.Authorization) error {
-	for attempt := 0; ; attempt++ {
-		res, err := p.privileged()(ctx, cmd, auth)
+// here; the CLI's deferred end-of-run pass is the longer retry. A
+// failure that left or found interrupted dpkg state — including this
+// command's own deadline expiring mid-transaction — runs the dpkg
+// repair sequence and retries once, so one slow tool cannot poison
+// every apt tool after it.
+func (p *PackageInstaller) runApt(ctx context.Context, tool, cmd, manual string, auth exec.Authorization, timeout time.Duration) error {
+	// Two independent retry paths, each at most once: the transient
+	// retry for a busy machine or a network hiccup, and the
+	// repair+retry for interrupted dpkg state. The repair path
+	// exists because a deadline kill can land mid-unpack (measured:
+	// the npm install killed at the old 10-minute ceiling), and
+	// from that moment every apt command fails with dpkg's
+	// interrupted diagnosis until someone runs the repair — a plain
+	// retry repeats the failure, and leaving the repair to the user
+	// fails the whole rest of the run for one tool's slowness.
+	//
+	// A sudo refusal is classified before either path: it is a
+	// PrivilegeError, and a retry must never become a second
+	// password prompt.
+	transientRetried := false
+	repairRetried := false
+	for {
+		res, err := p.privilegedT(timeout)(ctx, cmd, auth)
 		if err == nil {
 			return nil
 		}
@@ -863,7 +1117,24 @@ func (p *PackageInstaller) runApt(ctx context.Context, tool, cmd, manual string,
 			p.printf("aes: could not install %s automatically. Run this yourself:\n\n    %s\n\n", tool, manual)
 			return &exec.PrivilegeError{Command: manual, NonInteractive: p.mode() == ModeNonInteractive}
 		}
-		if attempt == 0 && aptTransientOutput(res.Stdout+"\n"+res.Stderr) {
+		if !repairRetried && needsDpkgRepair(err, res) {
+			repairRetried = true
+			p.detail("apt install of %s left or found interrupted dpkg state; repairing and retrying once", tool)
+			if rerr := p.RepairDpkg(ctx, manual); rerr != nil {
+				if _, ok := rerr.(*exec.PrivilegeError); ok {
+					p.printf("aes: could not install %s automatically. Run this yourself:\n\n    %s\n\n", tool, manual)
+					return rerr
+				}
+				// The original failure stays the headline — it is
+				// why this install failed — with the repair's own
+				// diagnosis attached, and no second retry: a repair
+				// that could not finish will not finish on a loop.
+				return fmt.Errorf("install %s: %w%s (dpkg repair also failed: %v)", tool, err, aptFailureDetail(res), rerr)
+			}
+			continue
+		}
+		if !transientRetried && aptTransientOutput(res.Stdout+"\n"+res.Stderr) {
+			transientRetried = true
 			p.detail("apt install of %s failed transiently; retrying once", tool)
 			if d := aptRetryDelays[len(aptRetryDelays)-1]; d > 0 {
 				select {
@@ -1314,6 +1585,20 @@ type AptWork struct {
 	// once, with the install command, so the two cannot disagree
 	// about which package owns the file.
 	owners []string
+	// installTimeout is the deadline InstallCommand runs under,
+	// scaled to the packages it names (see aptTimeoutFor). It is
+	// computed with the command so a printed batch and the run
+	// that executes it share one budget. Zero (a hand-built
+	// AptWork in a test) falls back to the base apt timeout.
+	installTimeout time.Duration
+}
+
+// timeout is the deadline for this work's install command.
+func (w AptWork) timeout() time.Duration {
+	if w.installTimeout > 0 {
+		return w.installTimeout
+	}
+	return aptBaseTimeout
 }
 
 // Commands returns every privileged command of this work in execution
@@ -1348,8 +1633,8 @@ type preparedAptSource struct {
 // It is idempotent within a run: a second call for the same tool
 // returns the same prepared source rather than fetching again.
 func (p *PackageInstaller) AptWorkFor(ctx context.Context, a Action) (AptWork, error) {
-	install, owners := p.aptInstallCommand(ctx, a)
-	work := AptWork{Tool: a.Tool, InstallCommand: install, owners: owners}
+	install, owners, timeout := p.aptInstallCommand(ctx, a)
+	work := AptWork{Tool: a.Tool, InstallCommand: install, owners: owners, installTimeout: timeout}
 	src := a.Target.AptSource
 	if src == nil || strings.TrimSpace(src.KeyringURL) == "" {
 		return work, nil
@@ -1378,8 +1663,8 @@ func (p *PackageInstaller) AptWorkFor(ctx context.Context, a Action) (AptWork, e
 // destinations are real; only the temp sources are placeholders, and
 // nothing runs them.
 func (p *PackageInstaller) AptWorkPreview(ctx context.Context, a Action) AptWork {
-	install, _ := p.aptInstallCommand(ctx, a)
-	work := AptWork{Tool: a.Tool, InstallCommand: install}
+	install, _, timeout := p.aptInstallCommand(ctx, a)
+	work := AptWork{Tool: a.Tool, InstallCommand: install, installTimeout: timeout}
 	src := a.Target.AptSource
 	if src == nil || strings.TrimSpace(src.KeyringURL) == "" {
 		return work

@@ -1136,6 +1136,11 @@ func TestAptForceReinstallCommandHasNoCommaPackageNames(t *testing.T) {
 	if strings.Contains(work.InstallCommand, "dpkg-dev,") {
 		t.Errorf("InstallCommand = %q, want no comma-carrying package token", work.InstallCommand)
 	}
+	// Three named packages (two owners + zsh) scale the deadline.
+	if got := work.timeout(); got != 40*time.Minute {
+		t.Errorf("install timeout = %s, want 40m for 3 packages", got)
+	}
+
 	manual := manualAptCommand(work.SourceCommands, work.InstallCommand)
 	for _, tok := range strings.Fields(manual) {
 		if strings.Contains(tok, ",") {
@@ -1153,4 +1158,95 @@ func TestAptForceReinstallCommandHasNoCommaPackageNames(t *testing.T) {
 	if strings.Contains(install, "dpkg-dev,") || !strings.Contains(install, "dpkg-dev docker.io zsh") {
 		t.Errorf("executed install = %q, want the owners as separate space-separated packages", install)
 	}
+}
+
+// The apt deadline scales with the packages named and stops at the
+// cap: a one-package install gets the measured base budget, and no
+// install — however many owners a repair names — waits past 90m.
+func TestAptTimeoutForScalesAndCaps(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		n    int
+		want time.Duration
+	}{
+		{0, 30 * time.Minute},
+		{1, 30 * time.Minute},
+		{2, 35 * time.Minute},
+		{3, 40 * time.Minute},
+		{13, 90 * time.Minute},
+		{100, 90 * time.Minute},
+	} {
+		if got := aptTimeoutFor(tc.n); got != tc.want {
+			t.Errorf("aptTimeoutFor(%d) = %s, want %s", tc.n, got, tc.want)
+		}
+	}
+}
+
+// M10, brew half: a transient brew failure (a dropped connection,
+// another brew process holding the lock) retries once instead of
+// failing the tool for the whole run; a failure retrying cannot fix
+// does not retry.
+func TestBrewTransientFailureRetriesOnce(t *testing.T) {
+	t.Parallel()
+
+	t.Run("network hiccup retries and succeeds", func(t *testing.T) {
+		calls := 0
+		p := &PackageInstaller{
+			RunUnprivileged: func(_ context.Context, cmd string) (exec.Result, error) {
+				calls++
+				if calls == 1 {
+					return exec.Result{ExitCode: 1, Stderr: "curl: (56) Connection reset by peer"}, exec.ErrFailed
+				}
+				return exec.Result{ExitCode: 0}, nil
+			},
+			IsRoot: func() bool { return false },
+			Out:    io.Discard,
+		}
+		if err := p.Install(context.Background(), pkgAction(manifest.ManagerBrew, "jq")); err != nil {
+			t.Fatalf("Install: %v", err)
+		}
+		if calls != 2 {
+			t.Errorf("brew ran %d times, want 2 (first try + one retry)", calls)
+		}
+	})
+
+	t.Run("brew lock retries", func(t *testing.T) {
+		calls := 0
+		p := &PackageInstaller{
+			RunUnprivileged: func(_ context.Context, cmd string) (exec.Result, error) {
+				calls++
+				if calls == 1 {
+					return exec.Result{ExitCode: 1, Stderr: "Error: Another active Homebrew process is already in progress"}, exec.ErrFailed
+				}
+				return exec.Result{ExitCode: 0}, nil
+			},
+			IsRoot: func() bool { return false },
+			Out:    io.Discard,
+		}
+		if err := p.Install(context.Background(), pkgAction(manifest.ManagerBrew, "jq")); err != nil {
+			t.Fatalf("Install: %v", err)
+		}
+		if calls != 2 {
+			t.Errorf("brew ran %d times, want 2", calls)
+		}
+	})
+
+	t.Run("fatal failure does not retry", func(t *testing.T) {
+		calls := 0
+		p := &PackageInstaller{
+			RunUnprivileged: func(_ context.Context, cmd string) (exec.Result, error) {
+				calls++
+				return exec.Result{ExitCode: 1, Stderr: "Error: No available formula with the name \"jq\""}, exec.ErrFailed
+			},
+			IsRoot: func() bool { return false },
+			Out:    io.Discard,
+		}
+		if err := p.Install(context.Background(), pkgAction(manifest.ManagerBrew, "jq")); err == nil {
+			t.Fatal("expected the brew failure")
+		}
+		if calls != 1 {
+			t.Errorf("brew ran %d times, want 1: a missing formula is the same missing formula on a retry", calls)
+		}
+	})
 }
