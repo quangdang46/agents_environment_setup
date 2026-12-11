@@ -8,11 +8,20 @@
 # npm-strategy tool failed with "strategy npm requires npm on PATH" while aes
 # reported node as present. Same shape as the rust/rustc entry, and the fix is
 # the same: give npm its own install rather than pretending it rides along.
+#
+# On linux the providing package changed when `node` moved to NodeSource
+# (2026-12-11): NodeSource's nodejs bundles npm and conflicts with Ubuntu's
+# npm package, so this tool's linux target installs that same nodejs
+# package through the same declared apt_source. Installing it when node
+# already did is a no-op for apt; the verify below is still this tool's
+# own claim, measured against the npm binary NodeSource ships.
 name: npm
 description: Node.js package manager
 category: runtime
 default: true
-# Both layers passed on the platform named below.
+# Both layers passed on the platform named below for the distro build;
+# the NodeSource path must re-prove Layer 2 on linux before this branch
+# merges.
 tested: true
 tested_on:
   - linux/arm64
@@ -20,7 +29,7 @@ tested_on:
   # fresh ubuntu:24.04 container with nodejs already present; `aes setup
   # --only npm` installed the npm package from the distro index and
   # `aes verify` reported StatusOK with a parsed version. Both measured
-  # 2026-09-28.
+  # 2026-09-28, for the distro build this entry no longer installs.
   - linux/amd64
 tags:
   - runtime
@@ -41,4 +50,8 @@ install:
   linux:
     strategy: package
     manager: apt
-    package: npm
+    package: nodejs
+    apt_source:
+      url: https://deb.nodesource.com/node_22.x nodistro main
+      keyring_url: https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key
+      keyring_sha256: b42e0321dabdc24e892115da705cf061167eac12a317f23d329862d0aa0a271d

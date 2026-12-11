@@ -499,9 +499,10 @@ This is an active, pre-1.0 project. Stated plainly:
   checksum-verified binary; `aes setup` then installs and verifies the default
   set end to end.
 - **69 tools in the catalog, 68 `tested: true` and 67 `default: true`.** The one
-  exception is `pi`: it installs from npm and then dies, because every
-  published version requires `node >= 22.19` and Ubuntu 24.04 ships 18.19.1.
-  It stays in the catalog at `tested: false` rather than being excluded.
+  exception is `pi`: every published version requires `node >= 22.19`, which
+  Ubuntu 24.04's distro Node (18.19.1) cannot run. The `node` tool now
+  installs NodeSource Node 22 on linux, so the runtime blocker is gone;
+  `pi` stays at `tested: false` until both proof layers pass on that build.
   (`hex` is proven on `darwin/arm64` only — its cask refuses other
   architectures — and is not in the default set.)
 - **The proof is per platform, and the scope is narrow.** Counted from the

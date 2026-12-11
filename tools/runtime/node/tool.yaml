@@ -11,36 +11,60 @@
 # The map says what each platform can actually supply. A tool whose floor is
 # above what its platform offers is now reported as unavailable rather than
 # stale, which is the distinction bead 8tv asked for.
+#
+# LINUX NOW SUPPLIES NODE 22, FROM NODESOURCE — the product decision
+# HANDOFF section 5.3 left open, taken 2026-12-11. The distro floor of
+# 18.0 stopped being honest when the catalog's own npm tools outgrew it:
+# wrangler 4.x requires node >=22.12.0 and every published pi requires
+# >=22.19.0 (both measured, see those manifests). Pinning the catalog
+# back to Node-18-era tools forever is the worse product: aes exists to
+# produce a working AI coding environment, and on stock Ubuntu that
+# environment needs a Node the distro does not ship. So linux installs
+# NodeSource's node_22.x build (22.24.0-1nodesource1 at measure time,
+# amd64 and arm64) through a declared apt_source — the same mechanism
+# postgres18/tailscale/vault already use, keyring pinned by sha256.
+# The linux floor is 22.19: the highest engines floor in the catalog
+# (pi), so a host carrying distro node 18 verifies as stale and aes
+# installs the NodeSource build over it instead of reporting success
+# on a runtime half the default set cannot start on.
 name: node
 description: Node.js JavaScript runtime
 category: runtime
 default: true
-# Both layers passed on the platform named below.
+dependencies:
+  # The NodeSource keyring is armored, like postgres's; apt's signed-by=
+  # needs the binary form and the installer shells out to gpg to convert
+  # it. Same dependency, same reason as postgres18.
+  - gnupg
+# Both layers passed on the platform named below for the distro build;
+# the NodeSource path must re-prove Layer 2 on linux before this branch
+# merges (fresh ubuntu:24.04, install from nothing, verify, re-run).
 tested: true
 tested_on:
   - linux/arm64
   # Layer 1: a real machine carrying node 26.2.0, verified against the darwin
-  # floor is NOT what applies here — FloorFor(linux) reads 18.0, and 26.2.0
-  # clears it. Layer 2: a fresh ubuntu:24.04 container with nothing but
+  # floor is NOT what applies here — FloorFor(linux) read 18.0 then, and
+  # 26.2.0 clears it. Layer 2: a fresh ubuntu:24.04 container with nothing but
   # ca-certificates, curl and git; `aes setup --only node` installed nodejs
   # from the distro index and `aes verify` reported StatusOK 18.19.1 with a
-  # parsed version, npm 9.2.0 also present. Both measured 2026-09-28.
+  # parsed version, npm 9.2.0 also present. Both measured 2026-09-28, for
+  # the distro build this entry no longer installs.
   - linux/amd64
 tags:
   - runtime
-# npm is NOT provided by this tool. On Ubuntu 24.04 `apt install nodejs`
-# installs node and NOT npm — measured 2026-09-28 in a fresh container (node
-# at /usr/bin/node, npm MISSING). npm is its own tool now, with its own
-# install and its own verify; a tool that needs it declares the dependency.
-# The reverse — preinstalling something an unrelated tool happens to use — is
-# how a manifest accrues untestable side effects while looking convenient.
+# npm is its own tool, with its own install and verify — but the package
+# that provides it on linux changed with this entry. Ubuntu's nodejs
+# ships no npm (measured 2026-09-28); NodeSource's nodejs bundles npm
+# and conflicts with Ubuntu's npm package, so the npm tool's linux
+# target now installs this same NodeSource nodejs package. The tools
+# stay separate because their verifies are separate claims.
 verify:
   command: node
   version:
     command: node --version
     min:
       darwin: "26.0"
-      linux: "18.0"
+      linux: "22.19"
 install:
   darwin:
     strategy: package
@@ -50,3 +74,7 @@ install:
     strategy: package
     manager: apt
     package: nodejs
+    apt_source:
+      url: https://deb.nodesource.com/node_22.x nodistro main
+      keyring_url: https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key
+      keyring_sha256: b42e0321dabdc24e892115da705cf061167eac12a317f23d329862d0aa0a271d
