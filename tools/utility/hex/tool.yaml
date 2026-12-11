@@ -71,10 +71,10 @@ install:
       amd64: hex
       arm64: hex
     asset:
-      amd64: hex-3.3.0-linux-x64
-      arm64: hex-3.3.0-linux-arm64
+      amd64: hex-3.7.0-linux-x64
+      arm64: hex-3.7.0-linux-arm64
     sha256:
-      # Both digests are of the bytes as published, fetched from the v3.3.0
-      # release and hashed on 2026-11-04.
-      amd64: e8c7b3a2ebeb1d7da5d6276d5f25145891d52178e3636347cb3ac331f7662622
-      arm64: a8a28cb8bc922f8e11fd5996e090d88aa143a2c3a65b07f1962435d0b15a24d1
+      # Both digests are of the bytes as published, fetched from the v3.7.0
+      # release and hashed on 2026-12-11.
+      amd64: 3a9255d36c1bd3a497aa02472f173f80e0ca0f5bfd7aa3e97ead5d4b578f6fb9
+      arm64: a61add240baffcb95b31f8c4a7cfd167b3b9f8c923000a744092d4fc42cb7a7d
