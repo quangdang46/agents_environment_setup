@@ -617,20 +617,18 @@ func (a *App) tty() bool {
 	return IsTerminal(os.Stdin)
 }
 
-// IsTerminal reports whether f is an interactive terminal.
+// IsTerminal reports whether f is an interactive terminal, by the
+// kernel's answer (platform.IsTerminal: TCGETS/TIOCGETA ioctl).
 //
-// It checks for a character device rather than running a shell command:
-// `command -v tmux` on a configured zsh returns an *alias* for a plugin
-// wrapper, which is not evidence that a binary exists.
+// It delegates rather than re-deriving: this package once kept its
+// own ModeCharDevice check, which counts /dev/null as a terminal,
+// so `aes setup --yes </dev/null` installed for real instead of
+// refusing with exit 2 — while the platform test for the correct
+// check stayed green, because the CLI path never called it (retest
+// C-3). One computation, in the platform package, or the two drift
+// again.
 func IsTerminal(f *os.File) bool {
-	if f == nil {
-		return false
-	}
-	info, err := f.Stat()
-	if err != nil {
-		return false
-	}
-	return info.Mode()&os.ModeCharDevice != 0
+	return platform.IsTerminal(f)
 }
 
 func (a *App) writeHelp(w io.Writer) {
