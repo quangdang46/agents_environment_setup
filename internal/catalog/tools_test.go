@@ -298,12 +298,16 @@ func TestAliasMustNotShadowASystemBinary(t *testing.T) {
 func TestVerifyCommandMustNotNameAWorldWritableDir(t *testing.T) {
 	c := loadTools(t)
 	for _, tool := range c.All() {
-		if tool.Verify == nil {
-			continue
-		}
 		probes := []string{}
-		if tool.Verify.Version != nil {
+		if tool.Verify != nil && tool.Verify.Version != nil {
 			probes = append(probes, tool.Verify.Version.Command)
+		}
+		// Companion probes run on every verify exactly like the
+		// primary's, so the same rule covers them.
+		for _, p := range tool.Provides {
+			if p.Version != nil {
+				probes = append(probes, p.Version.Command)
+			}
 		}
 		for _, probe := range probes {
 			for _, bad := range []string{"/tmp/", "/var/tmp/", "/dev/shm/"} {

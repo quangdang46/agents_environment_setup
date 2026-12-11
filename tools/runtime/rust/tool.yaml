@@ -10,7 +10,13 @@ tags:
 - runtime
 provides:
 - rustc
-- cargo
+# cargo is the companion rustc's toolchain is useless without: builds
+# shell out to it, so presence alone never proved the toolchain works.
+# Its probe mirrors rustc's floor — cargo versions track rustc's.
+- name: cargo
+  version:
+    command: cargo --version
+    min: '1.20'
 verify:
   command: rustc
   version:

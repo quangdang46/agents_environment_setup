@@ -294,7 +294,7 @@ func binariesFor(t *manifest.Tool) []string {
 		add(t.Verify.Command)
 	}
 	for _, p := range t.Provides {
-		add(p)
+		add(p.Name)
 	}
 	return out
 }

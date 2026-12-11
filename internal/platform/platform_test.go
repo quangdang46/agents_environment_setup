@@ -15,7 +15,7 @@ import (
 // GOOS keys, so Supports can be exercised without a real catalog.
 func toolWith(oses ...string) *manifest.Tool {
 	t := &manifest.Tool{
-		Name: "t", Description: "fixture", Provides: []string{"t"},
+		Name: "t", Description: "fixture", Provides: []manifest.Provide{{Name: "t"}},
 		Install: map[string]manifest.Target{},
 	}
 	for _, osName := range oses {
@@ -133,7 +133,7 @@ func TestTargetReturnsTheHostRecipe(t *testing.T) {
 	t.Parallel()
 
 	tool := &manifest.Tool{
-		Name: "rg", Description: "ripgrep", Provides: []string{"rg"},
+		Name: "rg", Description: "ripgrep", Provides: []manifest.Provide{{Name: "rg"}},
 		Install: map[string]manifest.Target{
 			OSLinux:  {Strategy: manifest.StrategyGithubRelease, Repository: "BurntSushi/ripgrep"},
 			OSDarwin: {Strategy: manifest.StrategyPackage, Manager: manifest.ManagerBrew, Package: "ripgrep"},

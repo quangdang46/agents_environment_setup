@@ -552,10 +552,17 @@ type Tool struct {
     Default      bool              `yaml:"default"`
     Tested       bool              `yaml:"tested"`
     Tags         []string          `yaml:"tags"`
-    Provides     []string          `yaml:"provides"`
+    Provides     []Provide         `yaml:"provides"`
     Dependencies []string          `yaml:"dependencies"`
     Verify       *Verify           `yaml:"verify"`
     Install      map[string]Target `yaml:"install"` // keyed by GOOS
+}
+
+// A provides entry is a bare binary name (presence-only) or a mapping
+// carrying the companion's own version probe.
+type Provide struct {
+    Name    string        `yaml:"name"`
+    Version *VersionCheck `yaml:"version"` // nil = presence-only companion
 }
 
 type Target struct {
@@ -585,6 +592,20 @@ type VersionCheck struct {
 `verify: null` and a non-empty `provides` verifies as: the command resolves on PATH → OK;
 otherwise Missing. `verify: null` with an empty `provides` is a validation error (nothing would
 be checked). `verify.version` without `verify.command` is a validation error.
+
+**Companion probes.** Every `provides` entry other than `verify.command` is a companion — a
+binary the primary may shell out to at runtime. An entry may declare its own `version` probe
+(`- name: cargo` + `version: {command: cargo --version, min: "1.20"}`); a companion with a
+declared probe is verified by running it under the same rules as the primary probe (floor,
+unknown on an unreadable version, the PATH-shadowing walk and its hard boundaries), and the
+tool's verdict aggregates it: a companion that does not run is not a working tool. An entry
+with no probe stays presence-only, and the result says so (`presence_only`) rather than
+implying a check that never ran. Validation: entry names are bare command names declared
+once; a probe's command must start with the companion's name (the verifier selects the binary
+under test by PATH order, so a probe naming another binary would report on a stranger); floors
+follow the `verify.version` rules; an entry naming `verify.command` may not redeclare its
+probe. A probe is only declared when the binary has a version command that prints a version
+and exits 0 — measured against the real binary, never assumed.
 
 Validation uses `yaml.Decoder.KnownFields(true)` so a typo fails loudly instead of being
 silently dropped.
@@ -692,10 +713,25 @@ type Result struct {
     Status  Status
     Version string // raw, when detected
     Path    string // resolved binary path — the one the verdict came from
-    ProbeFailed bool   // the version command ran and exited non-zero
-    ProbeError  string // why the probe produced no version, verbatim
+    ProbeFailed bool   // a version command (primary or companion) ran and exited non-zero
+    ProbeError  string // why the primary probe produced no version, verbatim
     ShadowedBy  string // same-named binary earlier on PATH that does not answer the probe
     ShadowedProbeError string // why the shadowing binary's probe failed
+    UnreadCandidates []string // candidates the walk budget never reached — shadow undetermined
+    Companions []CompanionResult // per-binary verdicts for provides entries other than the primary
+}
+
+type CompanionResult struct {
+    Name    string
+    Status  Status
+    Version string
+    Path    string
+    PresenceOnly bool // no probe declared; Status rests on existence alone
+    ProbeFailed bool
+    ProbeError  string
+    ShadowedBy  string
+    ShadowedProbeError string
+    UnreadCandidates []string
 }
 
 func Verify(t *manifest.Tool) Result
@@ -796,6 +832,20 @@ binary outside `$AES_HOME/bin`:
 A candidate rescues only by answering (exit 0 with a parseable version). When no candidate
 answers, the original verdict stands and `ShadowedBy` stays empty: shadowing is a claim about a
 second binary, and it is made only when that binary was actually read.
+
+The walk applies per binary, companions included: a companion with a declared probe gets the
+same walk under the same boundaries, and its impostor is named on the companion's result
+(`companions[].shadowed_by` in JSON), because a primary that shells out to a shadowed helper
+fails at runtime while a presence check reports health. The tool's `Status` aggregates its
+binaries — missing outranks unknown outranks stale — and a companion's probe failure sets
+`ProbeFailed`, so setup's rollback and no-retry decisions see it.
+
+All walks in one `Verify` share one time budget of a single probe timeout. A candidate
+receives whatever time remains; when the budget runs out, the walk stops and the candidates it
+never probed are reported (`unread_candidates`) rather than silently dropped — "none
+answered" must not be claimed for binaries nobody read, and a PATH carrying N hanging
+same-named binaries must not add N timeouts to one verify. `doctor` reports an exhausted
+budget as an undetermined-shadow warning naming the unread candidates.
 
 ```go
 // internal/state/state.go

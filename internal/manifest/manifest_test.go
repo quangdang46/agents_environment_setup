@@ -742,6 +742,113 @@ verify:
 	})
 }
 
+// A provides entry may carry its own version probe (#43): the mapping
+// form parses, the bare-name form stays presence-only, and the probe
+// is held to the same rules as verify.version.
+func TestProvidesProbesParse(t *testing.T) {
+	t.Parallel()
+
+	tool, err := Parse([]byte(`
+name: rust
+description: Rust toolchain via rustc and cargo
+provides:
+  - rustc
+  - name: cargo
+    version:
+      command: cargo --version
+      min: "1.70"
+verify:
+  command: rustc
+  version:
+    command: rustc --version
+    min: "1.20"
+install:
+  linux:
+    strategy: package
+    manager: apt
+    package: cargo
+`))
+	if err != nil {
+		t.Fatalf("provides with a companion probe rejected: %v", err)
+	}
+	if len(tool.Provides) != 2 {
+		t.Fatalf("Provides = %+v, want 2 entries", tool.Provides)
+	}
+	if tool.Provides[0].Name != "rustc" || tool.Provides[0].Version != nil {
+		t.Errorf("bare entry = %+v, want rustc presence-only", tool.Provides[0])
+	}
+	cargo := tool.Provides[1]
+	if cargo.Name != "cargo" || cargo.Version == nil || cargo.Version.Command != "cargo --version" {
+		t.Errorf("companion entry = %+v, want cargo with its probe", cargo)
+	}
+	if cargo.Version.Min.FloorFor("linux") != "1.70" {
+		t.Errorf("companion floor = %q, want 1.70", cargo.Version.Min.FloorFor("linux"))
+	}
+	if got := tool.ProvideNames(); len(got) != 2 || got[0] != "rustc" || got[1] != "cargo" {
+		t.Errorf("ProvideNames = %v, want [rustc cargo]", got)
+	}
+
+	// The probed form round-trips: a catalog rewrite must not drop the
+	// companion's probe back to presence-only.
+	encoded, err := yaml.Marshal(tool)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	second, err := Parse(encoded)
+	if err != nil {
+		t.Fatalf("re-parse: %v\n%s", err, encoded)
+	}
+	if !reflect.DeepEqual(tool, second) {
+		t.Errorf("round trip changed the tool:\n first: %+v\nsecond: %+v", tool, second)
+	}
+}
+
+func TestProvidesProbesReject(t *testing.T) {
+	t.Parallel()
+
+	base := func(provides string) string {
+		return `
+name: rust
+description: Rust toolchain via rustc and cargo
+provides:
+` + provides + `
+verify:
+  command: rustc
+  version:
+    command: rustc --version
+install:
+  linux:
+    strategy: package
+    manager: apt
+    package: cargo
+`
+	}
+	for _, tc := range []struct {
+		name     string
+		provides string
+		wantErr  string
+	}{
+		{"duplicate entry", "  - cargo\n  - cargo\n", "listed more than once"},
+		{"probe names another binary", "  - name: cargo\n    version:\n      command: rustc --version\n", "must start with"},
+		{"probe without command", "  - name: cargo\n    version:\n      min: \"1.70\"\n", "requires a command"},
+		{"malformed floor", "  - name: cargo\n    version:\n      command: cargo --version\n      min: \"latest\"\n", "dotted integers"},
+		{"probe redeclared on verify.command", "  - name: rustc\n    version:\n      command: rustc --version\n", "declare its probe under verify.version"},
+		{"unknown key in mapping", "  - name: cargo\n    probe: cargo --version\n", "not found"},
+		{"path as name", "  - ../cargo\n", "not a valid command name"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := Parse([]byte(base(tc.provides)))
+			if err == nil {
+				t.Fatalf("manifest accepted, want error containing %q", tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("error = %v, want it to mention %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
 // TestRoundTrip proves a Tool survives a marshal/parse cycle unchanged, so a
 // catalog can rewrite a manifest without silently changing it.
 func TestRoundTrip(t *testing.T) {

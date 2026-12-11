@@ -28,6 +28,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	aesexec "github.com/quangdang46/agents_environment_setup/internal/exec"
 	"github.com/quangdang46/agents_environment_setup/internal/manifest"
@@ -122,6 +123,55 @@ type Result struct {
 	// different program, a permission error means it is a broken copy — and
 	// the reader cannot tell them apart from the path alone.
 	ShadowedProbeError string
+	// UnreadCandidates are same-named binaries the shadowing walk never
+	// probed because its shared time budget ran out (see walkBudget).
+	// Non-empty means the shadow question is undetermined, not answered:
+	// a working binary may sit behind them. Reported rather than
+	// silently dropped, because "no candidate answered" and "no
+	// candidate was read" want different responses from the reader.
+	UnreadCandidates []string
+	// Companions carries the per-binary verdicts for every provides
+	// entry other than the primary binary, in manifest order. A tool's
+	// Status aggregates them (see verifyInner): a companion that does
+	// not run is not a working tool, whatever the primary printed.
+	Companions []CompanionResult
+}
+
+// CompanionResult is the verdict for one companion binary — a provides
+// entry other than the primary binary.
+//
+// It mirrors Result's shape per binary because a companion fails in the
+// same ways a primary does: missing, shadowed, broken, stale, or
+// present with an unreadable version. PresenceOnly marks the one shape
+// a primary cannot have: a companion with no declared probe, verified
+// by existence alone. The flag is carried so no consumer mistakes that
+// existence check for a probe that ran.
+type CompanionResult struct {
+	Name    string
+	Status  Status
+	Version string // raw, when the companion's probe read one
+	Path    string // resolved path of the binary the verdict came from
+	// PresenceOnly reports that the manifest declares no probe for this
+	// companion, so Status rests on existence alone.
+	PresenceOnly bool
+	// ProbeFailed reports that the companion's probe ran and exited
+	// non-zero (and was not rescued by the shadowing walk): the binary
+	// exists and does not work. It feeds Result.ProbeFailed, because a
+	// broken companion is a broken install in the same way a broken
+	// primary is.
+	ProbeFailed bool
+	// ProbeError is why the companion's probe produced no version,
+	// verbatim, in the same shape as Result.ProbeError.
+	ProbeError string
+	// ShadowedBy / ShadowedProbeError name a same-named binary earlier
+	// on PATH that does not answer the companion's probe, while the
+	// binary at Path does — the primary's shadowing semantics, applied
+	// to the companion's name.
+	ShadowedBy         string
+	ShadowedProbeError string
+	// UnreadCandidates are same-named binaries the companion's walk
+	// never probed because the shared walk budget ran out.
+	UnreadCandidates []string
 }
 
 // versionRe finds the first dotted-integer run in a line, plus any trailing
@@ -558,6 +608,10 @@ func probeEnv(tgt Target) []string {
 // unchanged, so the candidate gets the same HOME and PATH tail the primary
 // probe gets.
 func probeCandidate(ctx context.Context, tgt Target, command, cand string) (aesexec.Result, error) {
+	return probeCandidateTimeout(ctx, tgt, command, cand, aesexec.VerifyTimeout)
+}
+
+func probeCandidateTimeout(ctx context.Context, tgt Target, command, cand string, timeout time.Duration) (aesexec.Result, error) {
 	env := probeEnv(tgt)
 	dir := filepath.Dir(cand)
 	if old, ok := lookupEnv(env, "PATH"); ok {
@@ -566,9 +620,35 @@ func probeCandidate(ctx context.Context, tgt Target, command, cand string) (aese
 		env = append(env, "PATH="+dir)
 	}
 	return aesexec.Run(ctx, command, aesexec.Options{
-		Timeout: aesexec.VerifyTimeout,
+		Timeout: timeout,
 		Env:     env,
 	})
+}
+
+// walkBudget is the one deadline every shadowing walk in a single Verify
+// shares (issue #44).
+//
+// Each candidate used to get the full verify timeout, so a PATH carrying
+// N slow or hanging same-named binaries could add N timeouts to one
+// tool's verify — and doctor verifies the whole catalog. The bound is
+// structural now: all walks in one Verify draw from a single budget of
+// one VerifyTimeout, started lazily at the first walk. A candidate
+// receives whatever time remains; when nothing remains, the walk stops
+// and the candidates it never probed are reported as unread rather than
+// silently dropped. A verify therefore costs at most its primary probes
+// plus one timeout of walking, however many impostors PATH carries.
+type walkBudget struct {
+	deadline time.Time
+}
+
+// remaining starts the budget on first use and reports what is left of
+// it. Starting lazily matters: the budget bounds walking, not the
+// primary probes that precede it.
+func (b *walkBudget) remaining() time.Duration {
+	if b.deadline.IsZero() {
+		b.deadline = time.Now().Add(aesexec.VerifyTimeout)
+	}
+	return time.Until(b.deadline)
 }
 
 // walkShadow probes the candidates after the PATH-resolved one and returns
@@ -581,17 +661,28 @@ func probeCandidate(ctx context.Context, tgt Target, command, cand string) (aese
 // candidate answers, the walk reports nothing and the primary verdict stands:
 // shadowing is a claim about a second binary, and it is only made when that
 // binary was actually read.
-func walkShadow(ctx context.Context, tgt Target, t *manifest.Tool, cands []string) (path, version string, ok bool) {
-	for _, cand := range cands[1:] {
-		run, err := probeCandidate(ctx, tgt, t.Verify.Version.Command, cand)
+//
+// Probing draws from budget, shared across every walk in the Verify. When
+// the budget runs out mid-walk, the candidates never probed come back as
+// unread: "none answered" must not be claimed for binaries nobody read.
+func walkShadow(ctx context.Context, tgt Target, command string, cands []string, budget *walkBudget) (path, version string, ok bool, unread []string) {
+	for i, cand := range cands[1:] {
+		rem := budget.remaining()
+		if rem <= 0 {
+			return "", "", false, cands[1+i:]
+		}
+		run, err := probeCandidateTimeout(ctx, tgt, command, cand, rem)
 		if err != nil {
+			if ctx.Err() != nil {
+				return "", "", false, cands[1+i:]
+			}
 			continue
 		}
 		if v := extractFromRun(run); v != "" {
-			return cand, v, true
+			return cand, v, true, nil
 		}
 	}
-	return "", "", false
+	return "", "", false, nil
 }
 
 // extractFromRun reads a version out of a completed probe run: stdout
@@ -731,40 +822,69 @@ func VerifyContext(ctx context.Context, t *manifest.Tool) Result {
 	return VerifyContextIn(ctx, Target{}, t)
 }
 
-func verifyInner(ctx context.Context, tgt Target, t *manifest.Tool) (Result, error) {
-	res := Result{Tool: t.Name, Status: StatusMissing}
+// binarySpec is one binary a tool declares, with the probe that judges
+// it. The primary spec carries verify.version; a companion spec carries
+// its provides entry's version, or nil for a presence-only companion.
+type binarySpec struct {
+	name    string
+	version *manifest.VersionCheck
+	primary bool
+}
 
-	// verify.command is the primary binary; provides lists the rest. Every one
-	// of them must resolve, not just the first — a tool can ship a binary that
-	// resolved while a companion it needs did not.
-	required := binaries(t)
-	if len(required) == 0 {
-		// Manifest validation rejects a tool that checks nothing, so this is
-		// unreachable from a validated manifest. Fail closed rather than
-		// reporting a tool as OK when nothing was actually checked.
-		return res, nil
-	}
-
-	// Presence is the first candidate resolving, exactly as before; the full
-	// candidate list for the primary binary is kept because the shadowing
-	// walk below needs the entries resolution order would have stepped over.
-	var primaryCands []string
-	for _, bin := range required {
-		cands := candidates(tgt, bin)
-		if len(cands) == 0 {
-			return res, nil
+// binarySpecs is everything that must resolve for the tool to count as
+// present: the primary binary first, then each companion, deduplicated
+// by name.
+//
+// The primary is verify.command when declared. Without one, the first
+// provides entry is primary and its own declared probe (if any) judges
+// it — a verify:null tool's first binary is the one its Path and
+// Version describe. A provides entry naming the primary is the primary,
+// not a companion; manifest validation already forbids it carrying a
+// second probe declaration.
+func binarySpecs(t *manifest.Tool) []binarySpec {
+	var specs []binarySpec
+	seen := map[string]bool{}
+	add := func(s binarySpec) {
+		if s.name == "" || seen[s.name] {
+			return
 		}
-		if res.Path == "" {
-			res.Path = cands[0]
-			primaryCands = cands
-		}
+		seen[s.name] = true
+		specs = append(specs, s)
 	}
-	res.Status = StatusOK
-
-	if t.Verify == nil || t.Verify.Version == nil || t.Verify.Version.Command == "" {
-		return res, nil
+	if t.Verify != nil && t.Verify.Command != "" {
+		add(binarySpec{name: t.Verify.Command, version: t.Verify.Version, primary: true})
 	}
+	for _, p := range t.Provides {
+		add(binarySpec{name: p.Name, version: p.Version, primary: len(specs) == 0})
+	}
+	return specs
+}
 
+// binaryVerdict is probeBinary's outcome for one binary, in the shape
+// both Result (primary) and CompanionResult (companions) are built from.
+type binaryVerdict struct {
+	status             Status
+	version            string
+	path               string
+	probeFailed        bool
+	probeError         string
+	shadowedBy         string
+	shadowedProbeError string
+	unread             []string
+}
+
+// probeBinary judges one binary: presence from cands, then its declared
+// probe under the same rules whatever the binary's role — the primary
+// and a companion fail in the same ways and are read by the same code,
+// so the two cannot drift into different notions of "works".
+//
+// cands must be non-empty; absence is the caller's verdict to record.
+func probeBinary(ctx context.Context, tgt Target, spec binarySpec, cands []string, budget *walkBudget) binaryVerdict {
+	v := binaryVerdict{status: StatusOK, path: cands[0]}
+	if spec.version == nil || spec.version.Command == "" {
+		// No probe declared: presence was the only claim, and it held.
+		return v
+	}
 	// The version command can fail, hang, or print something unparseable. A
 	// declared minimum that could not be checked is reported as unknown, never
 	// resolved into a verdict the machine does not support.
@@ -777,12 +897,12 @@ func verifyInner(ctx context.Context, tgt Target, t *manifest.Tool) (Result, err
 	// was present and found, and then its own version command could not be
 	// run, so it reported as unknown. That is the same missing-PATH
 	// assumption as lookPath, one layer later.
-	run, err := probeCandidate(ctx, tgt, t.Verify.Version.Command, res.Path)
+	run, err := probeCandidate(ctx, tgt, spec.version.Command, v.path)
 	// The floor is the one for THIS platform. A tool declaring
 	// min: {darwin: 26, linux: 18} is satisfied by node 18 on linux; reading
 	// the scalar would report it stale, which is the node-18 failure that
 	// started bead 8tv.
-	min := t.Verify.Version.Min.FloorFor(goosOf(tgt.Host))
+	min := spec.version.Min.FloorFor(goosOf(tgt.Host))
 	if err != nil {
 		// ErrFailed is the binary running and failing; ErrTimeout is the probe
 		// running out of budget. Only the first says anything about the tool.
@@ -816,11 +936,11 @@ func verifyInner(ctx context.Context, tgt Target, t *manifest.Tool) (Result, err
 		// when the truth was "this host's node is 18 and this needs 22".
 		// Rolling back cannot fix an interpreter, so the rollback is skipped
 		// and the caller's runtime-version message gets to say why.
-		res.ProbeFailed = errors.Is(err, aesexec.ErrFailed) && !LooksLikeRuntimeRefusal(probeErr)
+		v.probeFailed = errors.Is(err, aesexec.ErrFailed) && !LooksLikeRuntimeRefusal(probeErr)
 		// The exec error is kept: it is the difference between "this tool is
 		// broken" and "your environment will not run this binary", and only
 		// the refusal names the second.
-		res.ProbeError = probeErr
+		v.probeError = probeErr
 		// PATH shadowing: the binary that failed may not be the tool at all,
 		// only an unrelated program that owns the name earlier on PATH. When
 		// the failure shape allows it (see shadowWalkWarranted), the verdict
@@ -828,23 +948,26 @@ func verifyInner(ctx context.Context, tgt Target, t *manifest.Tool) (Result, err
 		// the impostor is named in ShadowedBy. Without this, setup's
 		// post-install verify read the impostor, rolled back a correct
 		// install, and repeated that on every run.
-		if shadowWalkWarranted(tgt, res) {
-			if path, version, ok := walkShadow(ctx, tgt, t, primaryCands); ok {
-				res.ShadowedBy = res.Path
-				res.ShadowedProbeError = res.ProbeError
-				res.Path = path
-				res.Version = version
+		if shadowWalkWarranted(tgt, Result{ProbeFailed: v.probeFailed, Path: v.path}) {
+			path, version, ok, unread := walkShadow(ctx, tgt, spec.version.Command, cands, budget)
+			v.unread = unread
+			if ok {
+				v.shadowedBy = v.path
+				v.shadowedProbeError = v.probeError
+				v.path = path
+				v.version = version
 				// The binary the verdict came from ran and answered, so
 				// nothing about it is broken: ProbeFailed must not survive
 				// the rescue, or setup would roll back the working install
 				// the walk just found.
-				res.ProbeFailed = false
-				res.ProbeError = ""
-				res.Status = StatusOK
+				v.probeFailed = false
+				v.probeError = ""
+				v.unread = nil
+				v.status = StatusOK
 				if min != "" && CompareVersions(version, min) < 0 {
-					res.Status = StatusStale
+					v.status = StatusStale
 				}
-				return res, nil
+				return v
 			}
 		}
 		// The probe was declared and it did not produce a version, so the
@@ -853,20 +976,117 @@ func verifyInner(ctx context.Context, tgt Target, t *manifest.Tool) (Result, err
 		// tool "installed" with version "" on the strength of a probe
 		// that had just failed (R7) — a success no evidence supported,
 		// and one a later run could not tell from a verified install.
-		res.Status = StatusUnknown
-		return res, nil
+		v.status = StatusUnknown
+		return v
 	}
-	res.Version = extractFromRun(run)
+	v.version = extractFromRun(run)
 	switch {
-	case res.Version == "":
+	case v.version == "":
 		// The probe exited 0 and printed no version on either stream:
 		// the slb shape (a wrong flag spelling that errors yet exits 0),
 		// or a tool whose version format the parser cannot read. Either
 		// way the declared probe proved nothing, so OK would be a claim
 		// nobody checked — unknown regardless of any floor.
+		v.status = StatusUnknown
+	case min != "" && CompareVersions(v.version, min) < 0:
+		v.status = StatusStale
+	}
+	return v
+}
+
+func verifyInner(ctx context.Context, tgt Target, t *manifest.Tool) (Result, error) {
+	res := Result{Tool: t.Name, Status: StatusMissing}
+
+	// verify.command is the primary binary; provides lists the rest. Every one
+	// of them must resolve, not just the first — a tool can ship a binary that
+	// resolved while a companion it needs did not.
+	specs := binarySpecs(t)
+	if len(specs) == 0 {
+		// Manifest validation rejects a tool that checks nothing, so this is
+		// unreachable from a validated manifest. Fail closed rather than
+		// reporting a tool as OK when nothing was actually checked.
+		return res, nil
+	}
+
+	// Presence is the first candidate resolving, exactly as before; the full
+	// candidate list per binary is kept because the shadowing walk needs
+	// the entries resolution order would have stepped over.
+	candLists := make(map[string][]string, len(specs))
+	missing := false
+	for _, s := range specs {
+		cands := candidates(tgt, s.name)
+		candLists[s.name] = cands
+		if len(cands) == 0 {
+			missing = true
+		}
+	}
+
+	// Every present binary is probed, companions included, even when
+	// another binary is missing: "the primary is gone but the companion
+	// runs" is a different machine from "nothing is here", and doctor
+	// can only say which if the companion was read. All walks draw from
+	// one budget, so a PATH full of impostors cannot multiply the cost.
+	budget := &walkBudget{}
+	verdicts := make(map[string]binaryVerdict, len(specs))
+	for _, s := range specs {
+		cands := candLists[s.name]
+		if len(cands) == 0 {
+			verdicts[s.name] = binaryVerdict{status: StatusMissing}
+			continue
+		}
+		verdicts[s.name] = probeBinary(ctx, tgt, s, cands, budget)
+	}
+
+	primary := verdicts[specs[0].name]
+	res.Path = primary.path
+	res.Version = primary.version
+	res.ProbeError = primary.probeError
+	res.ShadowedBy = primary.shadowedBy
+	res.ShadowedProbeError = primary.shadowedProbeError
+	res.UnreadCandidates = primary.unread
+	res.ProbeFailed = primary.probeFailed
+
+	// The tool's verdict aggregates its binaries'. A companion that
+	// does not run is not a working tool: the primary shells out to it
+	// at runtime, so reporting OK on the primary's word alone is the
+	// claim issue #43 exists to retire. Unknown outranks stale — a
+	// binary whose version could not be read is not known to be old —
+	// and missing outranks both.
+	anyUnknown := primary.status == StatusUnknown
+	anyStale := primary.status == StatusStale
+	for _, s := range specs[1:] {
+		v := verdicts[s.name]
+		cr := CompanionResult{
+			Name:               s.name,
+			Status:             v.status,
+			Version:            v.version,
+			Path:               v.path,
+			PresenceOnly:       s.version == nil || s.version.Command == "",
+			ProbeFailed:        v.probeFailed,
+			ProbeError:         v.probeError,
+			ShadowedBy:         v.shadowedBy,
+			ShadowedProbeError: v.shadowedProbeError,
+			UnreadCandidates:   v.unread,
+		}
+		res.Companions = append(res.Companions, cr)
+		if v.probeFailed {
+			// A broken companion is a broken install: setup's rollback
+			// and no-retry decisions read ProbeFailed, and they must
+			// see the companion's failure, not just the primary's.
+			res.ProbeFailed = true
+		}
+		anyUnknown = anyUnknown || v.status == StatusUnknown
+		anyStale = anyStale || v.status == StatusStale
+	}
+	switch {
+	case missing:
+		res.Status = StatusMissing
+	case anyUnknown:
 		res.Status = StatusUnknown
-	case min != "" && CompareVersions(res.Version, min) < 0:
+	case anyStale:
 		res.Status = StatusStale
+	default:
+		res.Status = StatusOK
 	}
 	return res, nil
 }
@@ -884,21 +1104,13 @@ func goosOf(h *platform.Host) string {
 
 // binaries is everything that must resolve for the tool to count as present:
 // the primary verify.command first, then each provides entry, deduplicated.
+// It is the names view of binarySpecs — one computation of the binary
+// list, so presence checks and probing can never disagree about it.
 func binaries(t *manifest.Tool) []string {
-	var out []string
-	seen := map[string]bool{}
-	add := func(b string) {
-		if b == "" || seen[b] {
-			return
-		}
-		seen[b] = true
-		out = append(out, b)
-	}
-	if t.Verify != nil {
-		add(t.Verify.Command)
-	}
-	for _, p := range t.Provides {
-		add(p)
+	specs := binarySpecs(t)
+	out := make([]string, 0, len(specs))
+	for _, s := range specs {
+		out = append(out, s.name)
 	}
 	return out
 }

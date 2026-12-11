@@ -2,6 +2,7 @@ package verifier
 
 import (
 	"context"
+	"reflect"
 	"testing"
 
 	"github.com/quangdang46/agents_environment_setup/internal/manifest"
@@ -237,13 +238,13 @@ func TestVerifyCommandAbsentIsMissing(t *testing.T) {
 // A tool may check presence purely through provides, with verify: null.
 func TestVerifyNilWithProvides(t *testing.T) {
 	t.Run("present", func(t *testing.T) {
-		got := Verify(&manifest.Tool{Name: "sh", Provides: []string{"sh"}})
+		got := Verify(&manifest.Tool{Name: "sh", Provides: []manifest.Provide{{Name: "sh"}}})
 		if got.Status != StatusOK {
 			t.Errorf("Status = %q, want %q", got.Status, StatusOK)
 		}
 	})
 	t.Run("absent", func(t *testing.T) {
-		got := Verify(&manifest.Tool{Name: "ghost", Provides: []string{missingBin}})
+		got := Verify(&manifest.Tool{Name: "ghost", Provides: []manifest.Provide{{Name: missingBin}}})
 		if got.Status != StatusMissing {
 			t.Errorf("Status = %q, want %q", got.Status, StatusMissing)
 		}
@@ -256,7 +257,7 @@ func TestVerifyMissingProvidesEntryIsDetected(t *testing.T) {
 	tool := &manifest.Tool{
 		Name:     "partial",
 		Verify:   &manifest.Verify{Command: "sh"},
-		Provides: []string{"sh", missingBin},
+		Provides: []manifest.Provide{{Name: "sh"}, {Name: missingBin}},
 	}
 	got := Verify(tool)
 	if got.Status != StatusMissing {
@@ -405,7 +406,7 @@ func TestVerifyIsRepeatable(t *testing.T) {
 	}
 	first := Verify(tool)
 	second := Verify(tool)
-	if first != second {
+	if !reflect.DeepEqual(first, second) {
 		t.Errorf("Verify is not deterministic: %+v then %+v", first, second)
 	}
 }
@@ -564,7 +565,7 @@ func TestBinariesDeduplicates(t *testing.T) {
 	tool := &manifest.Tool{
 		Name:     "x",
 		Verify:   &manifest.Verify{Command: "sh"},
-		Provides: []string{"sh", "sh", "cat"},
+		Provides: []manifest.Provide{{Name: "sh"}, {Name: "sh"}, {Name: "cat"}},
 	}
 	got := binaries(tool)
 	want := []string{"sh", "cat"}

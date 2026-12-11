@@ -68,6 +68,29 @@ type toolReport struct {
 	// Doctor's unknown anomaly is unactionable without it: "could not be
 	// read" does not distinguish a usage error from a permission refusal.
 	ProbeError string `json:"probe_error,omitempty"`
+	// UnreadCandidates are same-named binaries the shadowing walk never
+	// probed because its shared time budget ran out. Present means the
+	// shadow question is undetermined, not answered.
+	UnreadCandidates []string `json:"unread_candidates,omitempty"`
+	// Companions carries the per-binary verdicts for provides entries
+	// other than the primary binary. The tool's Status aggregates
+	// them; this is where a consumer learns WHICH binary decided it.
+	Companions []companionReport `json:"companions,omitempty"`
+}
+
+// companionReport is one companion binary's verdict in JSON, mirroring
+// verifier.CompanionResult. PresenceOnly marks a companion verified by
+// existence alone, so a consumer never mistakes it for a probed one.
+type companionReport struct {
+	Name               string   `json:"name"`
+	Status             string   `json:"status"`
+	Version            string   `json:"version,omitempty"`
+	Path               string   `json:"path,omitempty"`
+	PresenceOnly       bool     `json:"presence_only,omitempty"`
+	ProbeError         string   `json:"probe_error,omitempty"`
+	ShadowedBy         string   `json:"shadowed_by,omitempty"`
+	ShadowedProbeError string   `json:"shadowed_probe_error,omitempty"`
+	UnreadCandidates   []string `json:"unread_candidates,omitempty"`
 }
 
 // report describes one tool as it is on the machine this App is running on.
@@ -89,6 +112,20 @@ func report(t *manifest.Tool, st *state.Store, tgt verifier.Target) toolReport {
 		ShadowedBy:         res.ShadowedBy,
 		ShadowedProbeError: res.ShadowedProbeError,
 		ProbeError:         res.ProbeError,
+		UnreadCandidates:   res.UnreadCandidates,
+	}
+	for _, c := range res.Companions {
+		row.Companions = append(row.Companions, companionReport{
+			Name:               c.Name,
+			Status:             string(c.Status),
+			Version:            c.Version,
+			Path:               c.Path,
+			PresenceOnly:       c.PresenceOnly,
+			ProbeError:         c.ProbeError,
+			ShadowedBy:         c.ShadowedBy,
+			ShadowedProbeError: c.ShadowedProbeError,
+			UnreadCandidates:   c.UnreadCandidates,
+		})
 	}
 	if st != nil {
 		_, row.Installed = st.Get(t.Name)
@@ -111,6 +148,39 @@ func shadowWarning(name, shadowedBy, shadowedProbeError, path, version string) s
 	return fmt.Sprintf("%s is shadowed by %s, which does not answer its version probe (%s); verified %s %s instead — remove the shadowing binary or move %s after %s on PATH",
 		name, shadowedBy, probeErrorSummary(shadowedProbeError), path, version,
 		filepath.Dir(shadowedBy), filepath.Dir(path))
+}
+
+// resultWarnings is every PATH-shadow warning a verdict carries: the
+// primary's, each companion's, and the undetermined-shadow note for
+// candidates the walk budget never reached. One helper for verify and
+// setup, so the two cannot drift into naming different binaries for
+// the same machine.
+func resultWarnings(toolName string, res verifier.Result) []string {
+	var out []string
+	if res.ShadowedBy != "" {
+		out = append(out, shadowWarning(toolName, res.ShadowedBy, res.ShadowedProbeError, res.Path, res.Version))
+	}
+	if len(res.UnreadCandidates) > 0 {
+		out = append(out, unreadWarning(toolName, res.UnreadCandidates))
+	}
+	for _, c := range res.Companions {
+		if c.ShadowedBy != "" {
+			out = append(out, shadowWarning(toolName+" companion "+c.Name, c.ShadowedBy, c.ShadowedProbeError, c.Path, c.Version))
+		}
+		if len(c.UnreadCandidates) > 0 {
+			out = append(out, unreadWarning(toolName+" companion "+c.Name, c.UnreadCandidates))
+		}
+	}
+	return out
+}
+
+// unreadWarning words the undetermined-shadow case: the walk budget
+// ran out before these candidates were probed, so neither "shadowed"
+// nor "clean" is known. The remedy is the same PATH decision as a
+// proven shadow, minus the certainty — the message says which.
+func unreadWarning(name string, unread []string) string {
+	return fmt.Sprintf("%s: probe budget exhausted before reading candidate(s) %s; whether a working binary sits behind them is undetermined — remove same-named binaries that hang or answer slowly, or move their directories after the real one on PATH",
+		name, strings.Join(unread, ", "))
 }
 
 // probeErrorSummary flattens a probe error to one line for a warning. The
@@ -395,6 +465,17 @@ func runVerify(ctx context.Context, app *App, f *Flags, extra any, args []string
 		if r.ShadowedBy != "" {
 			fmt.Fprintf(app.Err, "aes: warning: %s\n", shadowWarning(r.Name, r.ShadowedBy, r.ShadowedProbeError, r.Path, r.Version))
 		}
+		if len(r.UnreadCandidates) > 0 {
+			fmt.Fprintf(app.Err, "aes: warning: %s\n", unreadWarning(r.Name, r.UnreadCandidates))
+		}
+		for _, c := range r.Companions {
+			if c.ShadowedBy != "" {
+				fmt.Fprintf(app.Err, "aes: warning: %s\n", shadowWarning(r.Name+" companion "+c.Name, c.ShadowedBy, c.ShadowedProbeError, c.Path, c.Version))
+			}
+			if len(c.UnreadCandidates) > 0 {
+				fmt.Fprintf(app.Err, "aes: warning: %s\n", unreadWarning(r.Name+" companion "+c.Name, c.UnreadCandidates))
+			}
+		}
 	}
 	if len(failure.Missing) > 0 || len(failure.Stale) > 0 {
 		return &verifyGateError{failure: failure}
@@ -559,12 +640,42 @@ func runDoctor(ctx context.Context, app *App, f *Flags, extra any, args []string
 			add("warning", driftPathShadowed, r.Name,
 				shadowWarning(r.Name, r.ShadowedBy, r.ShadowedProbeError, r.Path, r.Version))
 		}
-		if verifier.Status(r.Status) == verifier.StatusUnknown {
+		if len(r.UnreadCandidates) > 0 {
+			add("warning", driftUnknown, r.Name, unreadWarning(r.Name, r.UnreadCandidates))
+		}
+		// The primary's unknown finding fires only when the primary
+		// itself went unread (its Version is empty exactly then). A
+		// tool unknown solely through a companion gets the companion
+		// finding below, naming the binary that actually failed.
+		if verifier.Status(r.Status) == verifier.StatusUnknown && r.Version == "" {
 			msg := "declares a minimum but its version could not be read"
 			if s := probeErrorSummary(r.ProbeError); s != "" {
 				msg += " (" + s + ")"
 			}
 			add("warning", driftUnknown, r.Name, msg)
+		}
+		// Companion findings mirror the primary's, per binary: a
+		// shadowed or unreadable companion is invisible in the tool's
+		// aggregate status alone, and the remedy names the companion.
+		for _, c := range r.Companions {
+			if c.ShadowedBy != "" {
+				add("warning", driftPathShadowed, r.Name,
+					shadowWarning(r.Name+" companion "+c.Name, c.ShadowedBy, c.ShadowedProbeError, c.Path, c.Version))
+			}
+			if len(c.UnreadCandidates) > 0 {
+				add("warning", driftUnknown, r.Name, unreadWarning(r.Name+" companion "+c.Name, c.UnreadCandidates))
+			}
+			if verifier.Status(c.Status) == verifier.StatusUnknown {
+				msg := fmt.Sprintf("companion %s declares a probe but its version could not be read", c.Name)
+				if s := probeErrorSummary(c.ProbeError); s != "" {
+					msg += " (" + s + ")"
+				}
+				add("warning", driftUnknown, r.Name, msg)
+			}
+			if r.Installed && verifier.Status(c.Status) == verifier.StatusStale {
+				add("warning", driftOutdated, r.Name,
+					fmt.Sprintf("companion %s is installed but below its declared minimum", c.Name))
+			}
 		}
 	}
 	addPartialInstallFindings(app, aesBinTools, untrackedAESBin, add)
