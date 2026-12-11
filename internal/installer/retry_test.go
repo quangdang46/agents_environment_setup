@@ -296,6 +296,12 @@ func TestIsTransientCoversEcosystemAndTimeouts(t *testing.T) {
 		{"timed out", errors.New("i/o timeout"), true},
 		{"404 package", errors.New("npm ERR! 404 Not Found"), false},
 		{"compile error", errors.New("error[E0308]: mismatched types"), false},
+		// C-4: broken dpkg state is deterministic. The apt command
+		// line carries DPkg::Lock::Timeout and the output carries
+		// apt's internal error; neither makes it a network hiccup
+		// a deferred retry can outwait.
+		{"apt internal error", errors.New("command failed with exit code 100: env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y --reinstall golang-1.22-go\nE: Internal Error, No file name for golang-1.22-go:amd64"), false},
+		{"dpkg reinst-required", errors.New("dpkg: dependency problems prevent configuration of golang-1.22-go: Package golang-1.22-src is not installed"), false},
 		{"nil", nil, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

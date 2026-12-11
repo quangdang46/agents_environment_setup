@@ -305,6 +305,8 @@ func failureBuckets(results []toolResult) []failureBucket {
 		switch {
 		case r.NeedsPrivilege:
 			add("privileged — needs a human", r.Name)
+		case installer.AptStateOutput(r.Error):
+			add("package manager state — dpkg/apt needs repair, then re-run", r.Name)
 		case isNetworkError(r.Error):
 			add("network/download — likely transient, re-run first", r.Name)
 		case strings.Contains(r.Error, "installed but verification says"):
@@ -328,7 +330,14 @@ type failureBucket struct {
 
 // isNetworkError matches the errors the retry layer also treats as
 // transient: downloads, statuses, timeouts, and exhausted retries.
+// Broken apt/dpkg state is never a network error, however the text
+// spells it — the apt command line itself carries
+// DPkg::Lock::Timeout, which the bare "timeout" needle below would
+// otherwise match (retest C-4).
 func isNetworkError(s string) bool {
+	if installer.AptStateOutput(s) {
+		return false
+	}
 	lower := strings.ToLower(s)
 	for _, sub := range []string{"download", "unexpected status", "timeout", "retry", "connection", "tls", "certificate", "dns", "eof", "reset by peer", "429", " 5"} {
 		if strings.Contains(lower, sub) {

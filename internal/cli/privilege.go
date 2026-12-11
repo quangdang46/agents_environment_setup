@@ -34,6 +34,13 @@ type privilegeBatch struct {
 	// repairDpkg records that `dpkg --audit` found half-configured
 	// state, so the batch starts with the repair step.
 	repairDpkg bool
+	// repairCommands is the repair plan computed for the dpkg
+	// state as it stands (reinstalls for reinst-required packages,
+	// then configure/fix-broken), spelled without sudo. It is
+	// computed once, here, so the printed batch names the actual
+	// reinstalls the preamble will run (I14) instead of a static
+	// sequence that omits them.
+	repairCommands []string
 	// commands is every privileged command of the batch in execution
 	// order, spelled with sudo: what the user is shown, what the JSON
 	// envelope carries, and what a human runs by hand if sudo cannot.
@@ -159,6 +166,7 @@ func buildPrivilegeBatch(ctx context.Context, app *App, rc *runContext, store *s
 	}
 	if !f.DryRun && pkg.DpkgNeedsRepair(ctx) {
 		batch.repairDpkg = true
+		batch.repairCommands = pkg.DpkgRepairPlan(ctx)
 	}
 	batch.commands = batchCommands(batch)
 	return batch, errs
@@ -172,13 +180,17 @@ func buildPrivilegeBatch(ctx context.Context, app *App, rc *runContext, store *s
 func batchCommands(batch *privilegeBatch) []string {
 	var out []string
 	if batch.repairDpkg {
-		// The repair sequence comes from the installer, the one
-		// place that decides what repairing dpkg runs: the printed
-		// batch must name every command the preamble may execute
-		// (the configure step, and the --fix-broken step it falls
-		// through to), or a privileged command would run that the
-		// user was never shown.
-		for _, c := range installer.DpkgRepairCommands() {
+		// The repair plan comes from the installer, the one place
+		// that decides what repairing dpkg runs: the printed batch
+		// must name every command the preamble may execute (the
+		// reinst-required reinstalls, the configure step, and the
+		// --fix-broken step it falls through to), or a privileged
+		// command would run that the user was never shown.
+		cmds := batch.repairCommands
+		if len(cmds) == 0 {
+			cmds = installer.DpkgRepairCommands()
+		}
+		for _, c := range cmds {
 			out = append(out, "sudo "+c)
 		}
 	}

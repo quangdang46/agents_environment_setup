@@ -728,6 +728,29 @@ func TestBatchCommandsPrintsTheFullDpkgRepairSequence(t *testing.T) {
 	}
 }
 
+// C-4: when the repair plan carries reinst-required reinstalls, the
+// printed batch names them — under sudo, before configure — because
+// the preamble runs exactly those commands and no privileged
+// command runs unprinted (I14).
+func TestBatchCommandsPrintsReinstRequiredReinstalls(t *testing.T) {
+	t.Parallel()
+
+	reinstall := "env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get -o DPkg::Lock::Timeout=120 install -y --reinstall golang-1.22-src"
+	batch := &privilegeBatch{
+		repairDpkg:     true,
+		repairCommands: append([]string{reinstall}, installer.DpkgRepairCommands()...),
+		works:          []installer.AptWork{{Tool: "go", InstallCommand: "apt-get install -y golang-go"}},
+	}
+	cmds := batchCommands(batch)
+	if len(cmds) == 0 || cmds[0] != "sudo "+reinstall {
+		t.Fatalf("batchCommands = %v, want the reinst-required reinstall first, under sudo", cmds)
+	}
+	joined := strings.Join(cmds, "\n")
+	if strings.Index(joined, "--reinstall golang-1.22-src") > strings.Index(joined, "dpkg --configure -a") {
+		t.Errorf("batchCommands = %v, want the reinstall before configure", cmds)
+	}
+}
+
 // The printed batch must not name the same physical apt source twice:
 // two tools sharing one repository produce one keyring write and one
 // list write in the plan the user approves (retest B-1).

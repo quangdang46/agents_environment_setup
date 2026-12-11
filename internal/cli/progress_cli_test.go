@@ -102,6 +102,22 @@ func TestSetupPrintsResumeHint(t *testing.T) {
 	}
 }
 
+// C-4: an apt internal error over broken dpkg state was bucketed
+// "network/download — likely transient" because the error text
+// carries the apt command's own DPkg::Lock::Timeout option. The
+// bucket must name the package-manager state, and isNetworkError
+// must not claim it.
+func TestAptInternalErrorIsNotNetworkBucket(t *testing.T) {
+	errText := "install go: command failed with exit code 100: env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get -o DPkg::Lock::Timeout=120 install -y --reinstall golang-1.22-go\nE: Internal Error, No file name for golang-1.22-go:amd64"
+	if isNetworkError(errText) {
+		t.Error("isNetworkError(apt internal error) = true, want false")
+	}
+	buckets := failureBuckets([]toolResult{{Name: "go", Status: outcomeFailed, Error: errText}})
+	if len(buckets) != 1 || !strings.Contains(buckets[0].Name, "package manager state") {
+		t.Errorf("buckets = %+v, want the package-manager-state bucket", buckets)
+	}
+}
+
 // The resume hint must never widen the selection: it may only name tools
 // the run resolved and that failed. Building it from the original flags
 // instead of the failure set would reinstall a tool that was already fine.

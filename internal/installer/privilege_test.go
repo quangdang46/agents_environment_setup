@@ -640,6 +640,12 @@ func TestRepairDpkgSequence(t *testing.T) {
 			IsRoot: func() bool { return true },
 			Out:    io.Discard,
 			RunUnprivileged: func(_ context.Context, cmd string) (exec.Result, error) {
+				// Detection reads (reinst-required query, audit) are
+				// not repair steps: answer them clean and keep them
+				// out of the step list the assertions judge.
+				if strings.HasPrefix(cmd, "dpkg-query") || cmd == "dpkg --audit" {
+					return exec.Result{ExitCode: 0}, nil
+				}
 				calls = append(calls, cmd)
 				if strings.Contains(cmd, "--fix-broken") {
 					return fixBroken()
@@ -716,6 +722,11 @@ func TestRepairDpkgPrintsCommandsBeforeRunning(t *testing.T) {
 		IsRoot: func() bool { return true },
 		Out:    &out,
 		RunUnprivileged: func(_ context.Context, cmd string) (exec.Result, error) {
+			// Detection reads run unprivileged and unprinted; only
+			// repair steps carry the print-before-run contract.
+			if strings.HasPrefix(cmd, "dpkg-query") || cmd == "dpkg --audit" {
+				return exec.Result{ExitCode: 0}, nil
+			}
 			printedAtCall = append(printedAtCall,
 				strings.Contains(out.String(), "running repair command: "+cmd))
 			if strings.Contains(cmd, "--fix-broken") {
@@ -754,6 +765,102 @@ func TestDpkgRepairCommandsShape(t *testing.T) {
 	want := "env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get -o DPkg::Lock::Timeout=120 install -y --fix-broken"
 	if cmds[1] != want {
 		t.Errorf("second repair command = %q, want %q", cmds[1], want)
+	}
+}
+
+// C-4 (retest round 2): dpkg killed mid-unpack leaves a package
+// reinst-required (iHR). Configure cannot pass it (its dependent
+// reports the package "not installed") and --fix-broken dies on
+// apt's internal error; reinstalling the flagged package is the
+// one move that clears the state. The repair must therefore
+// reinstall each reinst-required package BEFORE configure, and
+// converge without a human.
+func TestRepairDpkgReinstRequired(t *testing.T) {
+	t.Parallel()
+
+	srcReinstalled := false
+	var steps []string
+	p := &PackageInstaller{
+		IsRoot: func() bool { return true },
+		Out:    io.Discard,
+		RunUnprivileged: func(_ context.Context, cmd string) (exec.Result, error) {
+			switch {
+			case strings.HasPrefix(cmd, "dpkg-query"):
+				if srcReinstalled {
+					return exec.Result{Stdout: "ii  golang-1.22-src\nii  golang-1.22-go\n"}, nil
+				}
+				return exec.Result{Stdout: "iHR golang-1.22-src\niU  golang-1.22-go\n"}, nil
+			case cmd == "dpkg --audit":
+				if srcReinstalled {
+					return exec.Result{ExitCode: 0}, nil
+				}
+				return exec.Result{Stdout: "The following packages are in a mess due to serious problems during\ninstallation.  They must be reinstalled for them (and any packages\nthat depend on them) to function properly:\n golang-1.22-src      Go programming language - source files\n"}, nil
+			case strings.Contains(cmd, "--reinstall golang-1.22-src"):
+				steps = append(steps, "reinstall-src")
+				srcReinstalled = true
+				return exec.Result{ExitCode: 0}, nil
+			case strings.Contains(cmd, "--fix-broken"):
+				steps = append(steps, "fix-broken")
+				if !srcReinstalled {
+					return exec.Result{ExitCode: 100, Stderr: "E: Internal Error, No file name for golang-1.22-go:amd64"}, exec.ErrFailed
+				}
+				return exec.Result{ExitCode: 0}, nil
+			case strings.Contains(cmd, "dpkg --configure -a"):
+				steps = append(steps, "configure")
+				if !srcReinstalled {
+					return exec.Result{ExitCode: 1, Stderr: "dpkg: dependency problems prevent configuration of golang-1.22-go:\n golang-1.22-go depends on golang-1.22-src; however:\n  Package golang-1.22-src is not installed."}, exec.ErrFailed
+				}
+				return exec.Result{ExitCode: 0}, nil
+			}
+			return exec.Result{ExitCode: 0}, nil
+		},
+	}
+	if err := p.RepairDpkg(context.Background(), "sudo dpkg --configure -a"); err != nil {
+		t.Fatalf("RepairDpkg on iHR state: %v", err)
+	}
+	if len(steps) != 2 || steps[0] != "reinstall-src" || steps[1] != "configure" {
+		t.Errorf("repair steps = %v, want [reinstall-src configure] (reinstall first, then configure converges)", steps)
+	}
+}
+
+// The plan the batch prints must name the reinstalls: one command
+// per reinst-required package, before configure. Detection reads
+// dpkg-query's R flag, with the audit section as fallback.
+func TestDpkgRepairPlanNamesReinstalls(t *testing.T) {
+	t.Parallel()
+
+	p := &PackageInstaller{
+		Out: io.Discard,
+		RunUnprivileged: func(_ context.Context, cmd string) (exec.Result, error) {
+			if strings.HasPrefix(cmd, "dpkg-query") {
+				return exec.Result{Stdout: "iHR golang-1.22-src\nii  jq\niHR golang-1.22-src\nrc  oldpkg\n"}, nil
+			}
+			return exec.Result{ExitCode: 0}, nil
+		},
+	}
+	plan := p.DpkgRepairPlan(context.Background())
+	if len(plan) != 3 {
+		t.Fatalf("plan = %v, want [reinstall configure fix-broken]", plan)
+	}
+	want := "env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get -o DPkg::Lock::Timeout=120 install -y --reinstall golang-1.22-src"
+	if plan[0] != want {
+		t.Errorf("plan[0] = %q, want %q", plan[0], want)
+	}
+	if plan[1] != dpkgRepairCommand || plan[2] != dpkgFixBrokenCommand {
+		t.Errorf("plan tail = %v, want the base sequence", plan[1:])
+	}
+}
+
+func TestParseReinstRequired(t *testing.T) {
+	t.Parallel()
+
+	query := "iHR golang-1.22-src\nii  jq\niU  golang-1.22-go\nrc  oldpkg\niFR halfpkg\n"
+	if got := parseReinstRequiredQuery(query); len(got) != 2 || got[0] != "golang-1.22-src" || got[1] != "halfpkg" {
+		t.Errorf("parseReinstRequiredQuery = %v, want [golang-1.22-src halfpkg]", got)
+	}
+	audit := "The following packages are in a mess due to serious problems during\ninstallation.  They must be reinstalled for them (and any packages\nthat depend on them) to function properly:\n golang-1.22-src      Go programming language - source files\n\nThe following packages have been triggered, but the trigger processing\n has not yet been done:\n libc-bin\n"
+	if got := parseReinstRequiredAudit(audit); len(got) != 1 || got[0] != "golang-1.22-src" {
+		t.Errorf("parseReinstRequiredAudit = %v, want [golang-1.22-src]", got)
 	}
 }
 

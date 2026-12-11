@@ -358,6 +358,44 @@ func ecosystemTransientOutput(out string) bool {
 	return false
 }
 
+// aptStateNeedles are fragments of apt/dpkg state failures: the
+// package database itself is broken (reinst-required packages,
+// half-configured state, apt's internal error over that state).
+// They are deterministic — the same command against the same dpkg
+// state fails identically — so no retry schedule fixes them; the
+// dpkg repair does.
+var aptStateNeedles = []string{
+	"internal error",
+	"no file name for",
+	"reinst-required",
+	"must be reinstalled",
+	"in a mess",
+	"dpkg: error",
+	"dependency problems prevent configuration",
+	"not fully installed",
+	"was interrupted",
+	"must manually run",
+	"half-configured",
+}
+
+// AptStateOutput reports whether output describes broken apt/dpkg
+// state rather than a transient failure. It is exported so the
+// CLI's failure buckets classify with the same needles the retry
+// layer uses: the retest's iHR failure was bucketed
+// "network/download — likely transient" because its error text
+// carried the apt command's own DPkg::Lock::Timeout option, and a
+// bucket that sends the user to re-run against broken dpkg state
+// is a wrong remedy wearing a label (retest C-4).
+func AptStateOutput(out string) bool {
+	lower := strings.ToLower(out)
+	for _, n := range aptStateNeedles {
+		if strings.Contains(lower, n) {
+			return true
+		}
+	}
+	return false
+}
+
 // IsTransient reports whether an install error looks transient — a lock
 // held by another process, a network failure — and therefore worth one
 // more attempt later in the run. The CLI's deferred pass uses it to
@@ -374,6 +412,9 @@ func IsTransient(err error) bool {
 		return false
 	}
 	s := err.Error()
+	if AptStateOutput(s) {
+		return false
+	}
 	if aptTransientOutput(s) || ecosystemTransientOutput(s) {
 		return true
 	}
