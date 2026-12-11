@@ -2,15 +2,16 @@ package installer
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
-	osexec "os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -1557,60 +1558,144 @@ func (p *PackageInstaller) printPrivilegeBox(tool, command string) {
 // A keyring is what makes apt accept packages from a repository at all, so an
 // unverified one is not a lesser risk than an unverified binary — it is the
 // thing that decides which binaries are acceptable.
-// dearmorKeyring converts an armored (ASCII) GPG keyring to the binary form
-// apt's signed-by= expects. It returns the input unchanged if gpg is not
-// available or the input is already binary, so a repository that publishes a
-// binary keyring keeps working and a missing gpg degrades to the previous
-// behaviour rather than failing the install.
+// dearmorKeyring converts an armored (ASCII) GPG keyring to the binary
+// form apt's signed-by= expects, in Go. It used to shell out to
+// gpg --dearmor, but staging a keyring happens before the privilege
+// decision — before gnupg can have been installed — so on a clean
+// machine the first apt-source tool failed with "gpg is not
+// installed" and only a rerun, after another tool had pulled gnupg
+// in, succeeded (retest B-2). The conversion is base64 plus a
+// CRC-24; nothing about it needs an external program, and depending
+// on install order for it was the bug.
 func dearmorKeyring(path string) ([]byte, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	// A binary keyring starts with the OpenPGP packet tag 0x99 (secret key
-	// packet, long form). An armored one starts with "-----BEGIN PGP".
-	if len(data) > 0 && data[0] == 0x99 {
-		return data, nil
+	return dearmorKeyringBytes(data)
+}
+
+// dearmorKeyringBytes decodes ASCII-armored OpenPGP key material to
+// its binary form. A binary keyring (first byte an OpenPGP packet
+// tag, high bit set) passes through unchanged. Anything else is an
+// error, never a best-effort pass-through: writing armored bytes
+// where apt expects binary produces NO_PUBKEY for a key that is
+// sitting in the file, a failure that points at the key rather than
+// at the format.
+func dearmorKeyringBytes(data []byte) ([]byte, error) {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
+		return nil, fmt.Errorf("the repository keyring is empty")
 	}
-	if _, err := osexec.LookPath("gpg"); err != nil {
-		// The bytes are ARMORED and apt's signed-by= needs the binary form.
-		// Writing the armored bytes anyway produces the one failure this
-		// whole function exists to prevent: apt reports
-		//
-		//   NO_PUBKEY FC9CA96ACA026560 ... is not signed
-		//
-		// for a key that is sitting in the file, and the message points at the
-		// key rather than at the format. Measured 2026-09-30 in a clean
-		// ubuntu:24.04 with only ca-certificates, curl and git: gpg is not
-		// installed, the keyring was written armored, and `vault` reported
-		// NO_PUBKEY for a key the manifest had already verified.
-		//
-		// So this is an error, not a best-effort pass-through. The remedy is
-		// one package, and saying so is more use than a keyring that cannot
-		// work.
-		return nil, fmt.Errorf("the repository key is armored and needs gpg to convert it, "+
-			"and gpg is not installed (apt-get install -y gnupg): %w", err)
+	if !bytes.HasPrefix(trimmed, []byte("-----BEGIN PGP")) {
+		if trimmed[0]&0x80 != 0 {
+			return data, nil
+		}
+		return nil, fmt.Errorf("the repository keyring is neither an armored PGP block nor a binary OpenPGP keyring")
 	}
-	// gpg does not write the dearmored keyring to stdout in a way a caller can
-	// capture reliably, so it is written to a file and read back. Measured on
-	// gpg 2.4.4: `--dearmor --output -` produced an empty stdout, and
-	// `--to-stdout` (the more memorable spelling) is not an option at all — gpg
-	// answers "invalid option". Both failures surface as a zero-length keyring,
-	// which reads as a corrupt download rather than a wrong flag.
-	dearmored := path + ".dearmored"
-	if err := osexec.Command("gpg", "--batch", "--yes",
-		"--dearmor", "--output", dearmored, path).Run(); err != nil {
-		return nil, fmt.Errorf("gpg --dearmor: %w", err)
+
+	var out []byte
+	rest := trimmed
+	blocks := 0
+	for {
+		begin := bytes.Index(rest, []byte("-----BEGIN PGP"))
+		if begin < 0 {
+			break
+		}
+		rest = rest[begin:]
+		block, consumed, err := decodeArmorBlock(rest)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, block...)
+		blocks++
+		rest = rest[consumed:]
 	}
-	out, err := os.ReadFile(dearmored)
-	os.Remove(dearmored)
-	if err != nil {
-		return nil, fmt.Errorf("read dearmored keyring: %w", err)
-	}
-	if len(out) == 0 {
-		return nil, fmt.Errorf("gpg --dearmor produced no output")
+	if blocks == 0 || len(out) == 0 {
+		return nil, fmt.Errorf("the repository keyring contains no decodable PGP block")
 	}
 	return out, nil
+}
+
+// decodeArmorBlock decodes one ASCII armor block starting at the
+// "-----BEGIN" line of data, returning the decoded bytes and how
+// many bytes of data the block consumed. Armor headers (Key: Value
+// lines before the blank line) are skipped; the base64 body may
+// wrap; a trailing "=XXXX" line is the CRC-24 of the decoded bytes
+// and is verified when present.
+func decodeArmorBlock(data []byte) ([]byte, int, error) {
+	lines := strings.Split(string(data), "\n")
+	consumed := 0
+	i := 0
+	advance := func() string {
+		line := strings.TrimRight(lines[i], "\r")
+		consumed += len(lines[i]) + 1
+		i++
+		return line
+	}
+	if i >= len(lines) || !strings.HasPrefix(lines[i], "-----BEGIN PGP") {
+		return nil, 0, fmt.Errorf("armored keyring does not start with a PGP header")
+	}
+	advance()
+	// Armor headers run until the first blank line.
+	for i < len(lines) {
+		line := advance()
+		if strings.TrimSpace(line) == "" {
+			break
+		}
+	}
+	var body strings.Builder
+	var crcLine string
+	ended := false
+	for i < len(lines) {
+		line := strings.TrimSpace(advance())
+		if strings.HasPrefix(line, "-----END PGP") {
+			ended = true
+			break
+		}
+		if strings.HasPrefix(line, "=") {
+			crcLine = line[1:]
+			continue
+		}
+		body.WriteString(line)
+	}
+	if !ended {
+		return nil, 0, fmt.Errorf("armored keyring block has no END line")
+	}
+	decoded, err := base64.StdEncoding.DecodeString(body.String())
+	if err != nil {
+		return nil, 0, fmt.Errorf("armored keyring body is not valid base64: %w", err)
+	}
+	if crcLine != "" {
+		want, err := base64.StdEncoding.DecodeString(crcLine)
+		if err != nil || len(want) != 3 {
+			return nil, 0, fmt.Errorf("armored keyring checksum line is malformed")
+		}
+		got := crc24(decoded)
+		if byte(got>>16) != want[0] || byte(got>>8) != want[1] || byte(got) != want[2] {
+			return nil, 0, fmt.Errorf("armored keyring checksum mismatch: the downloaded key material is damaged")
+		}
+	}
+	if consumed > len(data) {
+		consumed = len(data)
+	}
+	return decoded, consumed, nil
+}
+
+// crc24 is the OpenPGP CRC-24 (RFC 4880 §6.1): polynomial 0x1864CFB,
+// initial value 0xB704CE.
+func crc24(data []byte) uint32 {
+	crc := uint32(0xB704CE)
+	for _, c := range data {
+		crc ^= uint32(c) << 16
+		for i := 0; i < 8; i++ {
+			crc <<= 1
+			if crc&0x1000000 != 0 {
+				crc ^= 0x1864CFB
+			}
+		}
+	}
+	return crc & 0xFFFFFF
 }
 
 // AptWork is the privileged work one apt action needs, computed before
@@ -1870,8 +1955,8 @@ func (p *PackageInstaller) prepareAptSourceFiles(ctx context.Context, a Action, 
 	// the armored form (postgresql.org does: ACCC4CF8.asc) written verbatim
 	// makes apt report NO_PUBKEY for a key that is right there in the
 	// file — the failure looks like a missing key rather than a format
-	// mismatch. gpg --dearmor converts; the key material is the same,
-	// only the envelope changes.
+	// mismatch. dearmorKeyring converts in Go; the key material is
+	// the same, only the envelope changes.
 	dearmored, err := dearmorKeyring(keyringFile)
 	if err != nil {
 		cleanup()
