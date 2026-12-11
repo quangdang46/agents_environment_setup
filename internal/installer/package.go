@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/sha256"
+	"errors"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -486,8 +487,11 @@ func (p *PackageInstaller) installApt(ctx context.Context, a Action) error {
 	// It is omitted otherwise. --reinstall re-unpacks every file of the
 	// package, so putting it on ordinary installs would rewrite files that
 	// were already correct on every setup run.
-	base, owners := p.aptInstallCommand(ctx, a)
-
+	// The install command and the apt-source preparation are computed
+	// together, once: AptWorkFor is the one place that decides what
+	// this tool's privileged work is, and the batch the CLI authorized
+	// was built from the same call.
+	//
 	// The apt source has to exist before apt is asked for the package, and
 	// preparing it is itself a privileged step: it writes a keyring to
 	// /usr/share/keyrings and a line to /etc/apt/sources.list.d. It used to run
@@ -498,15 +502,17 @@ func (p *PackageInstaller) installApt(ctx context.Context, a Action) error {
 	// says stale" against a 2.1.1 floor, which sends the user to look at a
 	// version number when the real fact is that nothing was installed.
 	//
-	// The fetch and the digest check need no elevation and happen now; the
-	// writes into system paths are privileged commands that run only after
-	// the same privilege decision as the install itself.
+	// The fetch and the digest check need no elevation and happen inside
+	// AptWorkFor; the writes into system paths are privileged commands
+	// that run only after the same privilege decision as the install
+	// itself.
+	work, err := p.AptWorkFor(ctx, a)
+	if err != nil {
+		return err
+	}
+	base, owners := work.InstallCommand, work.owners
 	var sourceCmds []string
 	if !p.sourcesDone[a.Tool] {
-		work, err := p.AptWorkFor(ctx, a)
-		if err != nil {
-			return err
-		}
 		sourceCmds = work.SourceCommands
 		if len(sourceCmds) > 0 {
 			defer p.discardPrepared(a.Tool)
@@ -569,10 +575,10 @@ func (p *PackageInstaller) installApt(ctx context.Context, a Action) error {
 			p.printf("aes: running privileged command: sudo %s\n", base)
 		}
 		if err := p.runSourceCommands(ctx, a.Tool, sourceCmds, manual); err != nil {
-			return err
+			return p.printManualOnPrivilege(a.Tool, manual, err)
 		}
 		if err := p.EnsureAptUpdate(ctx, manual); err != nil {
-			return err
+			return p.printManualOnPrivilege(a.Tool, manual, err)
 		}
 		return p.runApt(ctx, a.Tool, p.sudoPrefix()+base, manual, p.sudoAuth("apt install"))
 	}
@@ -580,7 +586,8 @@ func (p *PackageInstaller) installApt(ctx context.Context, a Action) error {
 	// Interactive or --yes. Print first — the user sees the exact commands
 	// before being asked, and before anything can run. --yes suppresses
 	// the question, never the printing (I14).
-	p.printPrivilegeBox(a.Tool, "sudo "+strings.Join(append(append([]string{}, sourceCmds...), base), " && sudo "))
+	shown := append(append([]string{}, sourceCmds...), aptUpdateCommand(), base)
+	p.printPrivilegeBox(a.Tool, "sudo "+strings.Join(shown, " && sudo "))
 	if err := p.authorize(base); err != nil {
 		// authorize names only the install; widen it to the full manual
 		// sequence so the printed remedy actually remedies.
@@ -687,6 +694,18 @@ func manualAptCommand(sourceCmds []string, install string) string {
 	return strings.Join(parts, " && ")
 }
 
+// printManualOnPrivilege prints the hand-run command sequence when a
+// step failed for privilege reasons, so the user's next move is in
+// front of them whichever step refused. Other errors pass through
+// untouched: their own diagnosis is the message.
+func (p *PackageInstaller) printManualOnPrivilege(tool, manual string, err error) error {
+	var pe *exec.PrivilegeError
+	if errors.As(err, &pe) {
+		p.printf("aes: could not install %s automatically. Run this yourself:\n\n    %s\n\n", tool, manual)
+	}
+	return err
+}
+
 // runPrivilegedStep runs one privileged command (spelled without sudo)
 // through the path this run's mode dictates: unprivileged as root, the
 // privileged runner otherwise. manual names the full hand-run sequence
@@ -696,7 +715,7 @@ func (p *PackageInstaller) runPrivilegedStep(ctx context.Context, cmd, manual st
 		return p.unprivileged()(ctx, cmd)
 	}
 	res, err := p.privileged()(ctx, p.sudoPrefix()+cmd, p.sudoAuth("apt privileged step"))
-	if err != nil && sudoRefused(res) {
+	if err != nil && (sudoRefused(res) || sudoRefusedText(err.Error())) {
 		return res, &exec.PrivilegeError{Command: manual, NonInteractive: p.mode() == ModeNonInteractive}
 	}
 	return res, err
@@ -806,7 +825,7 @@ func (p *PackageInstaller) runApt(ctx context.Context, tool, cmd, manual string,
 		if err == nil {
 			return nil
 		}
-		if sudoRefused(res) {
+		if sudoRefused(res) || sudoRefusedText(err.Error()) {
 			p.printf("aes: could not install %s automatically. Run this yourself:\n\n    %s\n\n", tool, manual)
 			return &exec.PrivilegeError{Command: manual, NonInteractive: p.mode() == ModeNonInteractive}
 		}
@@ -1242,6 +1261,11 @@ type AptWork struct {
 	SourceCommands []string
 	// InstallCommand is the apt install itself.
 	InstallCommand string
+	// owners is the set of packages that own the tool's binary, for
+	// the archive restore a forced repair performs. It is computed
+	// once, with the install command, so the two cannot disagree
+	// about which package owns the file.
+	owners []string
 }
 
 // Commands returns every privileged command of this work in execution
@@ -1276,8 +1300,8 @@ type preparedAptSource struct {
 // It is idempotent within a run: a second call for the same tool
 // returns the same prepared source rather than fetching again.
 func (p *PackageInstaller) AptWorkFor(ctx context.Context, a Action) (AptWork, error) {
-	install, _ := p.aptInstallCommand(ctx, a)
-	work := AptWork{Tool: a.Tool, InstallCommand: install}
+	install, owners := p.aptInstallCommand(ctx, a)
+	work := AptWork{Tool: a.Tool, InstallCommand: install, owners: owners}
 	src := a.Target.AptSource
 	if src == nil || strings.TrimSpace(src.KeyringURL) == "" {
 		return work, nil

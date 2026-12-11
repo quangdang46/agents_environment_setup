@@ -497,6 +497,9 @@ func (a *App) configureRegistry(f *Flags) {
 	}
 	if p := a.Registry.PackageInstaller(); p != nil {
 		p.Mode = mode
+		// The legacy field mirrors the mode so no reader has to know
+		// which spelling a construction site used.
+		p.NonInteractive = mode == installer.ModeNonInteractive
 		if p.In == nil {
 			p.In = a.In
 		}

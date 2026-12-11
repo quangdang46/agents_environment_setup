@@ -326,9 +326,16 @@ var sudoRefusalNeedles = []string{
 // distinction decides exit 5 versus exit 6: only a refusal is fixed by
 // the user running the command by hand.
 func sudoRefused(res exec.Result) bool {
-	out := strings.ToLower(res.Stdout + "\n" + res.Stderr)
+	return sudoRefusedText(res.Stdout + "\n" + res.Stderr)
+}
+
+// sudoRefusedText is sudoRefused over raw output text. Callers check
+// the error's text too: the runner's Result carries sudo's stderr,
+// but an error that already wrapped that output is the same evidence.
+func sudoRefusedText(out string) bool {
+	lower := strings.ToLower(out)
 	for _, n := range sudoRefusalNeedles {
-		if strings.Contains(out, n) {
+		if strings.Contains(lower, n) {
 			return true
 		}
 	}

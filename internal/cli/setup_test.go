@@ -678,11 +678,14 @@ func TestSuccessfulInstallLeavesNoRetainedBinary(t *testing.T) {
 		t.Fatalf("install: exit = %d, want 0 (%v)", code, sum)
 	}
 	// A second install with the binary removed retains, then discards.
+	// Removing the binary behind state's back is drift, and drift is
+	// repaired under --force (without it setup reports and exits 6) —
+	// so the repair run carries the flag, as the resume command would.
 	bin := filepath.Join(h.binDir, "tool")
 	if err := os.Remove(bin); err != nil {
 		t.Fatalf("remove: %v", err)
 	}
-	if code, sum := h.run(t, "--only", "tool"); code != ExitOK {
+	if code, sum := h.run(t, "--only", "tool", "--force"); code != ExitOK {
 		t.Fatalf("reinstall: exit = %d, want 0 (%v)", code, sum)
 	}
 	if _, err := os.Stat(installer.PrevPath(bin)); !os.IsNotExist(err) {

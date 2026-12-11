@@ -40,6 +40,24 @@ func (r *recorder) installers() (unpriv, priv func(context.Context, string) (exe
 	return unpriv, priv
 }
 
+// The exact apt spellings the installer runs. The environment pin and
+// the lock timeout are part of the contract: a one-command run cannot
+// answer debconf dialogs, and a busy dpkg lock is not a broken machine.
+const (
+	aptUpdateCmd  = "env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get -o DPkg::Lock::Timeout=120 update"
+	aptInstallJQ  = "env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get -o DPkg::Lock::Timeout=120 install -y jq"
+)
+
+// findCall returns the first recorded command containing substr.
+func findCall(calls []string, substr string) string {
+	for _, c := range calls {
+		if strings.Contains(c, substr) {
+			return c
+		}
+	}
+	return ""
+}
+
 func pkgAction(manager, pkg string) Action {
 	return Action{
 		Tool: "jq",
@@ -159,7 +177,7 @@ func TestAptInteractiveWithoutConfirmationDoesNotRun(t *testing.T) {
 	}
 	// The command must still have been printed: the user has to be able to
 	// see what was declined.
-	if !strings.Contains(out.String(), "apt-get install -y jq") {
+	if !strings.Contains(out.String(), "install -y jq") {
 		t.Errorf("command was not printed; output was:\n%s", out.String())
 	}
 }
@@ -206,12 +224,14 @@ func TestAptInteractiveConfirmedRuns(t *testing.T) {
 		t.Fatalf("Install: %v", err)
 	}
 
-	want := "sudo apt-get install -y jq"
-	if len(rec.privileged) != 1 || rec.privileged[0] != want {
-		t.Errorf("privileged calls = %v, want [%q]", rec.privileged, want)
+	// The index refresh runs once, before the install, both under the
+	// one confirmation.
+	want := []string{"sudo " + aptUpdateCmd, "sudo " + aptInstallJQ}
+	if len(rec.privileged) != len(want) || rec.privileged[0] != want[0] || rec.privileged[1] != want[1] {
+		t.Errorf("privileged calls = %v, want %v", rec.privileged, want)
 	}
 	// Printed before running — the ordering is the guarantee.
-	if strings.Index(out.String(), "apt-get install -y jq") < 0 {
+	if strings.Index(out.String(), "install -y jq") < 0 {
 		t.Errorf("command was not printed; output was:\n%s", out.String())
 	}
 }
@@ -234,9 +254,9 @@ func TestAptNonInteractiveUsesSudoDashN(t *testing.T) {
 		t.Fatalf("Install: %v", err)
 	}
 
-	want := "sudo -n apt-get install -y jq"
-	if len(rec.privileged) != 1 || rec.privileged[0] != want {
-		t.Errorf("privileged calls = %v, want [%q]", rec.privileged, want)
+	want := []string{"sudo -n " + aptUpdateCmd, "sudo -n " + aptInstallJQ}
+	if len(rec.privileged) != len(want) || rec.privileged[0] != want[0] || rec.privileged[1] != want[1] {
+		t.Errorf("privileged calls = %v, want %v", rec.privileged, want)
 	}
 	if rec.authAsked != nil {
 		t.Errorf("non-interactive mode prompted: %v", rec.authAsked)
@@ -284,7 +304,7 @@ func TestAptNonInteractiveFailureDoesNotRetryOrHang(t *testing.T) {
 	if len(rec.privileged) != 1 {
 		t.Errorf("privileged runner called %d times, want exactly 1 (no retry loop)", len(rec.privileged))
 	}
-	if !strings.Contains(out.String(), "apt-get install -y jq") {
+	if !strings.Contains(out.String(), "install -y jq") {
 		t.Errorf("the manual command was not printed; output was:\n%s", out.String())
 	}
 }
@@ -311,11 +331,14 @@ func TestAptAsRootNeedsNoSudo(t *testing.T) {
 	if len(rec.privileged) != 0 {
 		t.Errorf("privileged calls = %v, want none: as root there is no escalation", rec.privileged)
 	}
-	if len(rec.unprivileged) != 1 || rec.unprivileged[0] != "apt-get install -y jq" {
-		t.Errorf("unprivileged calls = %v, want [\"apt-get install -y jq\"] with no sudo", rec.unprivileged)
+	want := []string{aptUpdateCmd, aptInstallJQ}
+	if len(rec.unprivileged) != len(want) || rec.unprivileged[0] != want[0] || rec.unprivileged[1] != want[1] {
+		t.Errorf("unprivileged calls = %v, want %v with no sudo", rec.unprivileged, want)
 	}
-	if strings.Contains(rec.unprivileged[0], "sudo") {
-		t.Errorf("command %q escalates despite already being root", rec.unprivileged[0])
+	for _, c := range rec.unprivileged {
+		if strings.Contains(c, "sudo") {
+			t.Errorf("command %q escalates despite already being root", c)
+		}
 	}
 }
 
@@ -367,14 +390,9 @@ func TestAptForceReinstallsRatherThanTrustingDpkg(t *testing.T) {
 	// (see TestAptForceReinstallsThePackageThatOwnsTheBinary), so the
 	// install command is the one that starts with apt-get, not simply the
 	// first command run.
-	install := ""
-	for _, cmd := range rec.unprivileged {
-		if strings.HasPrefix(cmd, "apt-get") {
-			install = cmd
-		}
-	}
+	install := findCall(rec.unprivileged, "install -y")
 	if install == "" {
-		t.Fatalf("no apt-get command among %v", rec.unprivileged)
+		t.Fatalf("no apt install among %v", rec.unprivileged)
 	}
 	if !strings.Contains(install, "--reinstall") {
 		t.Errorf("forced apt command = %q, want --reinstall.\n"+
@@ -419,14 +437,9 @@ func TestAptForceReinstallsThePackageThatOwnsTheBinary(t *testing.T) {
 		t.Fatalf("Install: %v", err)
 	}
 
-	install := ""
-	for _, cmd := range rec {
-		if strings.HasPrefix(cmd, "apt-get") {
-			install = cmd
-		}
-	}
+	install := findCall(rec, "install -y")
 	if install == "" {
-		t.Fatalf("no apt-get command among %v", rec)
+		t.Fatalf("no apt install among %v", rec)
 	}
 	if !strings.Contains(install, "rustc") {
 		t.Errorf("forced apt command = %q, want it to name rustc.\n"+
@@ -458,12 +471,14 @@ func TestAptFirstInstallDoesNotAskDpkgWhoOwnsTheBinary(t *testing.T) {
 	if err := p.Install(context.Background(), pkgAction(manifest.ManagerApt, "jq")); err != nil {
 		t.Fatalf("Install: %v", err)
 	}
-	if len(rec.unprivileged) != 1 {
-		t.Fatalf("unprivileged calls = %v, want exactly one", rec.unprivileged)
+	// The refresh and the install — and no owner lookup anywhere.
+	if len(rec.unprivileged) != 2 {
+		t.Fatalf("unprivileged calls = %v, want the update and the install", rec.unprivileged)
 	}
-	if strings.Contains(rec.unprivileged[0], "dpkg -S") {
-		t.Errorf("a first install ran %q; the owner lookup is for a repair only",
-			rec.unprivileged[0])
+	for _, c := range rec.unprivileged {
+		if strings.Contains(c, "dpkg -S") {
+			t.Errorf("a first install ran %q; the owner lookup is for a repair only", c)
+		}
 	}
 }
 
@@ -486,11 +501,12 @@ func TestAptWithoutForceDoesNotReinstall(t *testing.T) {
 	if err := p.Install(context.Background(), pkgAction(manifest.ManagerApt, "jq")); err != nil {
 		t.Fatalf("Install: %v", err)
 	}
-	if len(rec.unprivileged) != 1 {
-		t.Fatalf("unprivileged calls = %v, want exactly one", rec.unprivileged)
+	install := findCall(rec.unprivileged, "install -y")
+	if install == "" {
+		t.Fatalf("no apt install among %v", rec.unprivileged)
 	}
-	if strings.Contains(rec.unprivileged[0], "--reinstall") {
-		t.Errorf("a first install ran %q; --reinstall is for a repair only", rec.unprivileged[0])
+	if strings.Contains(install, "--reinstall") {
+		t.Errorf("a first install ran %q; --reinstall is for a repair only", install)
 	}
 }
 
@@ -516,11 +532,12 @@ func TestAptForceRespectsThePrivilegeModel(t *testing.T) {
 		if err := p.Install(context.Background(), action); err != nil {
 			t.Fatalf("Install: %v", err)
 		}
-		if len(rec.privileged) != 1 || !strings.Contains(rec.privileged[0], "sudo apt-get install") {
-			t.Fatalf("privileged = %v, want a confirmed sudo apt-get", rec.privileged)
+		install := findCall(rec.privileged, "install -y")
+		if install == "" || !strings.HasPrefix(install, "sudo ") {
+			t.Fatalf("privileged = %v, want a confirmed sudo apt install", rec.privileged)
 		}
-		if !strings.Contains(rec.privileged[0], "--reinstall") {
-			t.Errorf("forced command %q lost --reinstall on the escalated path", rec.privileged[0])
+		if !strings.Contains(install, "--reinstall") {
+			t.Errorf("forced command %q lost --reinstall on the escalated path", install)
 		}
 		// The command is printed before the question, so what is about to run
 		// is visible before anyone types anything.
@@ -544,11 +561,12 @@ func TestAptForceRespectsThePrivilegeModel(t *testing.T) {
 		if err := p.Install(context.Background(), action); err != nil {
 			t.Fatalf("Install: %v", err)
 		}
-		if !strings.HasPrefix(rec.privileged[0], "sudo -n apt-get install") {
-			t.Errorf("non-interactive command = %q, want it to start with `sudo -n`", rec.privileged[0])
+		install := findCall(rec.privileged, "install -y")
+		if !strings.HasPrefix(install, "sudo -n ") {
+			t.Errorf("non-interactive command = %q, want it to start with `sudo -n`", install)
 		}
-		if !strings.Contains(rec.privileged[0], "--reinstall") {
-			t.Errorf("forced command %q lost --reinstall on the sudo -n path", rec.privileged[0])
+		if !strings.Contains(install, "--reinstall") {
+			t.Errorf("forced command %q lost --reinstall on the sudo -n path", install)
 		}
 	})
 }
@@ -572,7 +590,7 @@ func TestPrivilegedCommandIsPrintedBeforeAnythingRuns(t *testing.T) {
 	var out bytes.Buffer
 	// The exact string the user is shown, which is the sudo form — not `base`,
 	// which is what actually gets executed.
-	const shown = "sudo apt-get install -y jq"
+	const shown = "sudo " + aptInstallJQ
 
 	var sawPrint bool
 	var ranWithoutPrinting bool
@@ -637,7 +655,7 @@ func TestNothingRunsWhenConfirmationIsDeclined(t *testing.T) {
 		t.Error("a privileged process ran after the user said no")
 	}
 	// Printed before the question, so the user could see what they refused.
-	if !strings.Contains(out.String(), "apt-get install -y jq") {
+	if !strings.Contains(out.String(), "install -y jq") {
 		t.Errorf("the command was not shown to the user before asking:\n%s", out.String())
 	}
 }
@@ -708,8 +726,8 @@ func TestInjectedAuthorizeIsConsulted(t *testing.T) {
 	}
 	// Authorize receives the command without the sudo prefix: it is the
 	// thing being authorized, not the wrapper.
-	if len(asked) != 1 || asked[0] != "apt-get install -y jq" {
-		t.Errorf("Authorize saw %v, want [\"apt-get install -y jq\"]", asked)
+	if len(asked) != 1 || asked[0] != aptInstallJQ {
+		t.Errorf("Authorize saw %v, want [%q]", asked, aptInstallJQ)
 	}
 }
 
@@ -835,14 +853,9 @@ func TestAptForceRestoresOnlyTheMissingFiles(t *testing.T) {
 		t.Fatalf("Install: %v", err)
 	}
 
-	install := ""
-	for _, cmd := range rec.unprivileged {
-		if strings.Contains(cmd, "apt-get install") {
-			install = cmd
-		}
-	}
+	install := findCall(rec.unprivileged, "install -y")
 	if install == "" {
-		t.Fatalf("no apt-get install among %v", rec.unprivileged)
+		t.Fatalf("no apt install among %v", rec.unprivileged)
 	}
 	if !strings.Contains(install, "--skip-old-files") {
 		t.Errorf("forced repair = %q, want it to skip the files that are already there.\n"+
@@ -925,17 +938,12 @@ func TestAptForceRestoresTheArchiveBeforeReinstalling(t *testing.T) {
 		t.Fatalf("Install: %v", err)
 	}
 
-	install := ""
-	for _, cmd := range rec.unprivileged {
-		if strings.Contains(cmd, "apt-get install") {
-			install = cmd
-		}
-	}
+	install := findCall(rec.unprivileged, "install -y")
 	if install == "" {
-		t.Fatalf("no apt-get install among %v", rec.unprivileged)
+		t.Fatalf("no apt install among %v", rec.unprivileged)
 	}
 	restore := strings.Index(install, "dpkg-deb --fsys-tarfile")
-	reinstall := strings.Index(install, "apt-get install")
+	reinstall := strings.Index(install, "install -y")
 	if restore < 0 {
 		t.Fatalf("forced repair = %q, want it to restore the package's files.\n"+
 			"dpkg runs a package's maintainer scripts before it unpacks the new files, "+
@@ -983,17 +991,18 @@ func TestAptForceRestoresInsideOnePrivilegedCommand(t *testing.T) {
 	if err := p.Install(context.Background(), action); err != nil {
 		t.Fatalf("Install: %v", err)
 	}
-	if len(rec.privileged) != 1 {
-		t.Fatalf("privileged calls = %v, want exactly one.\n"+
-			"The restore and the reinstall are one repair; asking the user to approve "+
-			"it twice is two decisions about one thing", rec.privileged)
+	// The index refresh is its own privileged step; the repair itself —
+	// restore plus reinstall — is one command, so the user approves one
+	// repair rather than the same repair twice.
+	cmd := findCall(rec.privileged, "dpkg-deb --fsys-tarfile")
+	if cmd == "" {
+		t.Fatalf("no restore among privileged calls %v", rec.privileged)
 	}
-	cmd := rec.privileged[0]
 	if !strings.Contains(cmd, "dpkg-deb --fsys-tarfile") {
 		t.Errorf("privileged command = %q, want it to restore the files", cmd)
 	}
-	if !strings.Contains(cmd, "apt-get install -y --reinstall git-lfs") {
-		t.Errorf("privileged command = %q, want it to reinstall git-lfs", cmd)
+	if !strings.Contains(cmd, "install -y --reinstall git-lfs") {
+		t.Errorf("privileged command = %q, want it to reinstall git-lfs in the same command as the restore", cmd)
 	}
 }
 
@@ -1052,14 +1061,9 @@ func TestAptForceFallsBackWhenTheArchiveCannotBeFetched(t *testing.T) {
 		t.Fatalf("Install: %v", err)
 	}
 
-	install := ""
-	for _, cmd := range rec.unprivileged {
-		if strings.Contains(cmd, "apt-get install") {
-			install = cmd
-		}
-	}
+	install := findCall(rec.unprivileged, "install -y")
 	if install == "" {
-		t.Fatalf("no apt-get install among %v", rec.unprivileged)
+		t.Fatalf("no apt install among %v", rec.unprivileged)
 	}
 	if strings.Contains(install, "dpkg-deb --extract") {
 		t.Errorf("repair = %q, want the plain reinstall.\n"+

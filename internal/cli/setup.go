@@ -414,7 +414,7 @@ func runSetup(ctx context.Context, app *App, f *Flags, extra any, args []string)
 		rcPath, rcErr := shellRCPath()
 		switch {
 		case rcErr != nil && errors.Is(rcErr, ErrUnsupportedShell):
-			fmt.Fprintf(app.Err, "aes: warning: %v\n     Source %s from your shell's startup file to use the installed tools.\n", rcErr, sum.EnvPath)
+			fmt.Fprintf(app.Err, "aes: warning: could not link the shell rc: %v\n     Source %s from your shell's startup file to use the installed tools.\n", rcErr, sum.EnvPath)
 		case rcErr != nil:
 			sum.EnvError = fmt.Sprintf("could not link the shell rc: %v", rcErr)
 			fmt.Fprintf(app.Err, "aes: %s\n", sum.EnvError)

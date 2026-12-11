@@ -148,7 +148,10 @@ func TestStrategyContributions(t *testing.T) {
 }
 
 // TestPackageManagersContributeNothing pins the rule that keeps PATH clean:
-// brew and apt already place their binaries on PATH.
+// brew and apt already place their binaries on PATH, so a package tool adds
+// no entry of its own. The one entry that always appears is the AES bin
+// directory: `aes` itself lives there, and env.sh must put it on PATH even
+// when no github-release tool is installed.
 func TestPackageManagersContributeNothing(t *testing.T) {
 	home := defaultStub(t)
 
@@ -156,8 +159,12 @@ func TestPackageManagersContributeNothing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Generate: %v", err)
 	}
-	if strings.Contains(string(brewOnly), "case \":$PATH:\"") {
-		t.Errorf("a package-manager tool added a PATH entry:\n%s", brewOnly)
+	// Exactly one guarded block: the AES bin dir, and nothing from brew.
+	if got := strings.Count(string(brewOnly), "case \":$PATH:\""); got != 1 {
+		t.Errorf("PATH blocks = %d, want 1 (the AES bin dir only):\n%s", got, brewOnly)
+	}
+	if !strings.Contains(string(brewOnly), filepath.Join(home, "bin")) {
+		t.Errorf("env.sh does not put the AES bin dir on PATH:\n%s", brewOnly)
 	}
 
 	withGo, err := Generate([]Tool{
@@ -167,9 +174,9 @@ func TestPackageManagersContributeNothing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Generate: %v", err)
 	}
-	// Exactly one guarded block: the go contribution and nothing from brew.
-	if got := strings.Count(string(withGo), "case \":$PATH:\""); got != 1 {
-		t.Errorf("PATH blocks = %d, want 1:\n%s", got, withGo)
+	// Two guarded blocks: the AES bin dir and the go contribution.
+	if got := strings.Count(string(withGo), "case \":$PATH:\""); got != 2 {
+		t.Errorf("PATH blocks = %d, want 2:\n%s", got, withGo)
 	}
 }
 
@@ -182,8 +189,12 @@ func TestDuplicateStrategyContributesOnce(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Generate: %v", err)
 	}
-	if got := strings.Count(string(out), "case \":$PATH:\""); got != 1 {
-		t.Errorf("PATH blocks = %d, want 1 for three tools sharing a strategy:\n%s", got, out)
+	// Two blocks: the shared go contribution once, plus the AES bin dir.
+	if got := strings.Count(string(out), "case \":$PATH:\""); got != 2 {
+		t.Errorf("PATH blocks = %d, want 2 for three tools sharing a strategy plus the AES bin dir:\n%s", got, out)
+	}
+	if got := strings.Count(string(out), "go/bin"); got != 2 {
+		t.Errorf("go/bin mentions = %d, want 2 (one guarded block names it twice):\n%s", got, out)
 	}
 }
 
