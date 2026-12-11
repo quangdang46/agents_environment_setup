@@ -65,16 +65,16 @@ install:
       hex: /Applications/Hex.app/Contents/MacOS/hex
   linux:
     strategy: github-release
-    release_tag: v3.7.0
+    release_tag: v3.8.1
     repository: anomalyco/hex
     binary:
       amd64: hex
       arm64: hex
     asset:
-      amd64: hex-3.7.0-linux-x64
-      arm64: hex-3.7.0-linux-arm64
+      amd64: hex-3.8.1-linux-x64
+      arm64: hex-3.8.1-linux-arm64
     sha256:
       # Both digests are of the bytes as published, fetched from the v3.7.0
       # release and hashed on 2026-12-11.
-      amd64: 3a9255d36c1bd3a497aa02472f173f80e0ca0f5bfd7aa3e97ead5d4b578f6fb9
-      arm64: a61add240baffcb95b31f8c4a7cfd167b3b9f8c923000a744092d4fc42cb7a7d
+      amd64: 95f8b500691be908c9e501f2ba20cc875debd729abd9f74bab2aa457cb2cc7e5
+      arm64: 60733e20d879cfe44ada96ee476768c6061d27dc683183b7efb361104a32c792

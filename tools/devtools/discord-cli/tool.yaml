@@ -31,7 +31,7 @@ verify:
 install:
   darwin:
     strategy: github-release
-    release_tag: v0.1.2
+    release_tag: v0.1.3
     repository: quangdang46/discord_cli
     binary:
       amd64: discord
@@ -40,11 +40,11 @@ install:
       amd64: discord-macos-x86_64.tar.gz
       arm64: discord-macos-aarch64.tar.gz
     sha256:
-      amd64: d4fb78f4d36a0276f8752871df66affc835a5fe736a4b2cae5681a9a086c38f7
-      arm64: 9f4561a3d6fb739e1ad876e7403baeca159e4ba7979cf11065d40c41f5a2f30c
+      amd64: 971e99168d37ac11ca7e6e3c4f3cbca9dd28558c5f0555215e8a82b34d07a5b2
+      arm64: b29921761033b61ba372d25b4ce54818df7fc87b08391778b3492edd2d185907
   linux:
     strategy: github-release
-    release_tag: v0.1.2
+    release_tag: v0.1.3
     repository: quangdang46/discord_cli
     binary:
       amd64: discord
@@ -53,5 +53,5 @@ install:
       amd64: discord-linux-x86_64.tar.gz
       arm64: discord-linux-aarch64.tar.gz
     sha256:
-      amd64: 3ad49bcb10eb5aaa2c08c1863ff21ba1d753d80ef10c4698df47e8edd6893b1b
-      arm64: ea67584a8c3c9cf6201d9f4e6ba5729fa2732bef3eef918b02091055a23d62ad
+      amd64: 65c89ea14c10500e451d46c702cc4d2097a6f0f5d475b7cc33a049515040882c
+      arm64: 5a5926f1c79b89a13f20b2fbff44afeb790a6e8f827ef56e9b85d4447c9062a2

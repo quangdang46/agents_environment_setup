@@ -25,7 +25,7 @@ verify:
 install:
   darwin:
     strategy: npm
-    npm_package: vercel@68.9.0
+    npm_package: vercel@69.0.0
   linux:
     strategy: npm
-    npm_package: vercel@68.9.0
+    npm_package: vercel@69.0.0

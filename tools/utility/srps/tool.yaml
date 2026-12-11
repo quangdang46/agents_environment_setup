@@ -56,7 +56,7 @@ install:
   linux:
     strategy: github-release
     repository: Dicklesworthstone/system_resource_protection_script
-    release_tag: v1.4.2
+    release_tag: v1.4.4
     # Raw ELF binaries, not archives — `file` reports "ELF 64-bit LSB
     # executable, x86-64, statically linked, Go BuildID=..." for both. That is
     # the isExecutable -> installRawExecutable path in archive.go (same shape
@@ -82,8 +82,8 @@ install:
     # NOT executed: this is an amd64 host, and a checksum is the only claim
     # made about it.
     sha256:
-      amd64: 2b59689cb5a978d69153c57257aeccf2d2457a61645dd1b8f05e8f5cc2e5e6fe
-      arm64: 3bb8ff20d52eff85bbea121f0e72b011cf018db2b1310d70fd4e5e1e971d5cb4
+      amd64: 5514ff54c10d566ebcec2acce2a517f126fc11942cea1cb1a1f1d2dd683dbac6
+      arm64: 4491652a935b13a5368b5856bf9a06b4fc0619d7736dc7a1bd8ed7af1b283b71
   darwin:
     # No darwin release asset exists, and that is a fact about every release
     # rather than about v1.4.2. Across all 25 releases of this repo the

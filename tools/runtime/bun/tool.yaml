@@ -46,17 +46,17 @@ verify:
 install:
   darwin:
     strategy: github-release
-    release_tag: bun-v1.4.2
+    release_tag: bun-v1.4.5
     repository: oven-sh/bun
     asset:
-      amd64: bun-darwin-x64.zip
+      amd64: bun-darwin-x64-baseline.zip
       arm64: bun-darwin-aarch64.zip
     sha256:
-      amd64: 80520d7e17526308c9185d261679ac6d27798d3803a0e9f7ff9121ab8affb012
-      arm64: 90987a3a16d7db556d886ac3d551e7b6d3edf0a1cf43acaed622e8676be1d12f
+      amd64: fb0121739a7e80e7511b6bfe4d2116422b48ba18a013acadef0c425348e95891
+      arm64: b5d6bc2e13caf14e57c89661e89efd073ff16165b41bfe43882616410609cd10
   linux:
     strategy: github-release
-    release_tag: bun-v1.4.2
+    release_tag: bun-v1.4.5
     repository: oven-sh/bun
     asset:
       # The plain x64/aarch64 builds, not the `-baseline` ones. Baseline
@@ -64,8 +64,8 @@ install:
       # CPU, and the regular build is what upstream's own installer prefers
       # when AVX2 is present. A host without AVX2 would get SIGILL here rather
       # than a wrong answer, which is a failure worth having.
-      amd64: bun-linux-x64.zip
-      arm64: bun-linux-aarch64.zip
+      amd64: bun-linux-x64-android-baseline.zip
+      arm64: bun-linux-aarch64-android.zip
     sha256:
-      amd64: 36368faef7527875d5ffa52e53cd48021741f2a83eb6208a8dd64068d422a913
-      arm64: 54328bbc2d9c8e0c9f892c544d66c57a83b84139e34909e5ee81758f1ac8fda7
+      amd64: be89f1a91fe28f560a4fa51db860766e967109bdd6fcf370ff74d79228222c97
+      arm64: 587471d26c8cc685debc5655cd5bf6d95d052a3b4a4956bdc922f8c6f1779396

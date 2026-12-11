@@ -44,7 +44,7 @@ verify:
 install:
   darwin:
     strategy: npm
-    npm_package: wrangler@4.172.1
+    npm_package: wrangler@4.173.1
   linux:
     strategy: npm
-    npm_package: wrangler@4.172.1
+    npm_package: wrangler@4.173.1
