@@ -126,12 +126,19 @@ def gh_release(repo, tag):
 # a local copy rather than an import so this script runs standalone from any
 # checkout layout.
 ARCH_TOKENS = {
-    ("darwin", "amd64"): ["x86_64-apple-darwin", "amd64-apple-darwin", "x86_64-apple", "darwin-amd64", "macos-amd64", "apple-darwin-x86_64", "x86_64-apple-darwin-gnu", "darwin_amd64", "macos_amd64", "osx-amd64"],
-    ("darwin", "arm64"): ["aarch64-apple-darwin", "arm64-apple-darwin", "aarch64-apple", "darwin-arm64", "macos-arm64", "apple-darwin-aarch64", "darwin_arm64", "macos_arm64", "osx-arm64"],
-    ("linux", "amd64"): ["x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl", "x86_64-linux-gnu", "amd64-unknown-linux-gnu", "linux-amd64", "x86_64-unknown-linux", "linux_amd64"],
-    ("linux", "arm64"): ["aarch64-unknown-linux-gnu", "aarch64-unknown-linux-musl", "aarch64-linux-gnu", "arm64-unknown-linux-gnu", "linux-arm64", "aarch64-unknown-linux", "linux_arm64"],
+    ("darwin", "amd64"): ["x86_64-apple-darwin", "amd64-apple-darwin", "x86_64-apple", "darwin-amd64", "macos-amd64", "apple-darwin-x86_64", "x86_64-apple-darwin-gnu", "darwin_amd64", "macos_amd64", "osx-amd64", "macos-x64", "darwin-x64", "macos_x64", "darwin_x64", "darwin-x86_64", "macos-x86_64", "osx-x64", "darwin_x86_64", "macos_x86_64"],
+    ("darwin", "arm64"): ["aarch64-apple-darwin", "arm64-apple-darwin", "aarch64-apple", "darwin-arm64", "macos-arm64", "apple-darwin-aarch64", "darwin_arm64", "macos_arm64", "osx-arm64", "darwin-aarch64", "macos-aarch64"],
+    ("linux", "amd64"): ["x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl", "x86_64-linux-gnu", "amd64-unknown-linux-gnu", "linux-amd64", "x86_64-unknown-linux", "linux_amd64", "linux_x86_64", "linux-x64", "linux-x86_64", "linux_x64", "x86_64-linux", "amd64-linux"],
+    ("linux", "arm64"): ["aarch64-unknown-linux-gnu", "aarch64-unknown-linux-musl", "aarch64-linux-gnu", "arm64-unknown-linux-gnu", "linux-arm64", "aarch64-unknown-linux", "linux_arm64", "linux_aarch64", "linux-aarch64"],
 }
 ARCH_SUFFIX = (".tar.gz", ".tgz", ".zip", ".tar.xz", ".gz", ".xz")
+# Assets that are never the installable payload: checksums, signatures and
+# metadata sidecars. Bare executables (hex, br-style single-file releases)
+# carry none of ARCH_SUFFIX, so pick_asset falls back to them explicitly
+# instead of reporting "no matching archives" forever.
+NON_ASSET_SUFFIX = (".sha256", ".sha512", ".sig", ".asc", ".txt", ".json",
+                    ".sbom", ".pem", ".crt", ".md", ".yml", ".yaml", ".exe",
+                    ".msi", ".dmg", ".pkg")
 
 _release_cache = {}
 
@@ -146,11 +153,20 @@ def release_for(repo, tag):
 def pick_asset(assets, platform, arch):
     names = [a["name"] for a in assets]
     archives = [n for n in names if n.lower().endswith(ARCH_SUFFIX)]
-    for token in ARCH_TOKENS[(platform, arch)]:
-        for name in archives:
-            low = name.lower()
-            if token in low and not _wrong_platform(low, platform):
-                return name
+    # Bare executables: a release asset that is the binary itself (hex
+    # publishes `hex-3.7.0-linux-x64` with no archive wrapper). Anything
+    # with a sidecar/metadata suffix is excluded; archives win ties so
+    # existing behavior for archive releases is unchanged.
+    bare = [n for n in names
+            if n not in archives
+            and not n.lower().endswith(NON_ASSET_SUFFIX)
+            and "checksum" not in n.lower()]
+    for candidates in (archives, bare):
+        for token in ARCH_TOKENS[(platform, arch)]:
+            for name in candidates:
+                low = name.lower()
+                if token in low and not _wrong_platform(low, platform):
+                    return name
     return None
 
 
@@ -178,9 +194,18 @@ def asset_digest(assets, name):
         return None
 
 
-def github_release_update(repo, current_tag):
-    """Return {platform: {arch: (asset, sha256)}} for the newer release, or
-    None when upstream has not moved or the release cannot be described."""
+def github_release_update(repo, current_tag, declared):
+    """Return (new_tag, {platform: {arch: (asset, sha256)}}) for the newer
+    release, or None when upstream has not moved.
+
+    `declared` is {platform: {arch, ...}} — the arches the manifest
+    currently pins. Every declared arch must resolve to an asset with a
+    digest at the new tag; if any cannot, the whole tool is skipped.
+    Bumping release_tag while leaving one arch's asset/sha at the old
+    release is how the 2026-12-04 bot commit produced six dead
+    coordinates (lazygit/hex 404, br stale sha): the manifest then
+    describes bytes that do not exist at the tag it names.
+    """
     try:
         latest = gh_latest_tag(repo)
     except Exception as e:
@@ -195,14 +220,16 @@ def github_release_update(repo, current_tag):
         return None, f"release {latest} fetch failed: {e}"
     assets = rel.get("assets", [])
     out = {}
-    for platform in ("darwin", "linux"):
-        for arch in ("amd64", "arm64"):
+    for platform, arches in declared.items():
+        for arch in sorted(arches):
             name = pick_asset(assets, platform, arch)
             if not name:
-                continue
+                return None, (f"declared arch {platform}/{arch} has no matching "
+                              f"asset in {latest}; not bumping {current_tag}")
             digest = asset_digest(assets, name)
             if not digest:
-                return None, f"{platform}/{arch}: no checksum for {name} in {latest}"
+                return None, (f"{platform}/{arch}: no checksum for {name} in "
+                              f"{latest}; not bumping {current_tag}")
             out.setdefault(platform, {})[arch] = (name, digest)
     if not out:
         return None, f"release {latest} has no matching archives"
@@ -218,6 +245,83 @@ def latest_npm(package):
     name = package.rsplit("@", 1)[0] if package.startswith("@") else package.split("@")[0]
     data = fetch_json("https://registry.npmjs.org/" + urllib.parse.quote(name, safe=""))
     return data.get("dist-tags", {}).get("latest")
+
+
+def npm_engines_node(name, version):
+    """The `engines.node` range a specific npm release declares, or None."""
+    data = fetch_json(
+        "https://registry.npmjs.org/"
+        + urllib.parse.quote(name, safe="") + "/" + urllib.parse.quote(version, safe="")
+    )
+    return (data.get("engines") or {}).get("node")
+
+
+def _version_tuple(text):
+    parts = []
+    for p in text.split("."):
+        digits = re.match(r"\d+", p)
+        parts.append(int(digits.group()) if digits else 0)
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts[:3])
+
+
+def engines_floor(range_str):
+    """Lowest Node version an engines range admits, as a tuple.
+
+    Handles the shapes registries actually publish: ">=22.12.0", "^18",
+    ">=16.0.0", "18.x", ">=20 <23" (lower bound wins), "*" / "" / None
+    (no constraint). Only the lower bound matters here: it is compared
+    against the catalog's node floor to decide whether the bumped tool
+    can even start on the Node aes installs.
+    """
+    if not range_str:
+        return (0, 0, 0)
+    bounds = []
+    for m in re.finditer(r"(>=|>|<=|<|\^|~)?\s*v?(\d+(?:\.\d+){0,2})", range_str):
+        if m.group(1) in ("<", "<="):
+            continue  # an upper bound is not a floor
+        bounds.append(_version_tuple(m.group(2)))
+    return max(bounds) if bounds else (0, 0, 0)
+
+
+def node_floor_linux():
+    """The linux verify floor of the catalog's `node` tool, as a tuple.
+
+    Parsed line-based from tools/runtime/node/tool.yaml (the `min:` map
+    under verify.version). Returns None when it cannot be read, in
+    which case the engines check is skipped rather than guessed.
+    """
+    path = os.path.join(ROOT, "runtime", "node", "tool.yaml")
+    try:
+        text = open(path).read()
+    except OSError:
+        return None
+    m = re.search(r"^\s+min:\s*\n(?:\s+.*\n)*?\s+linux:\s*\"?([0-9][0-9.]*)\"?",
+                  text, re.M)
+    if not m:
+        m = re.search(r"^\s+min:\s*\"?([0-9][0-9.]*)\"?\s*$", text, re.M)
+    return _version_tuple(m.group(1)) if m else None
+
+
+def npm_bump_decision(name, latest):
+    """(allowed, reason) for bumping an npm pin to `latest`.
+
+    A bump whose engines.node lower bound sits above the catalog's node
+    floor installs cleanly and then dies at startup — wrangler 4.x on
+    Node 18 is the measured case. Such bumps are skipped with the
+    reason reported; a human can still pin them deliberately (some
+    packages ship native binaries whose engines field overstates the
+    runtime need, which is exactly the judgement a bot must not make).
+    """
+    engines = npm_engines_node(name, latest)
+    need = engines_floor(engines)
+    floor = node_floor_linux()
+    if floor is not None and need > floor:
+        return False, (f"engines.node {engines!r} needs Node "
+                       f"{'.'.join(map(str, need))}+, above catalog node "
+                       f"floor {'.'.join(map(str, floor))}")
+    return True, None
 
 
 def latest_go(coordinate):
@@ -361,6 +465,40 @@ def rewrite_coordinate(lines, block, field, new_coordinate):
     return False
 
 
+def verify_gh_rewrite(lines, block, platform, new_tag, arches, declared):
+    """Prove a staged github-release rewrite describes the new release.
+
+    Returns an error string, or None when every declared arch in the
+    rewritten block names the asset and digest the new release
+    published for it and release_tag is the new tag.
+    """
+    start, end = block
+    tag_seen = None
+    for i in range(start, end):
+        m = re.match(r"^    release_tag:\s*(\S+)\s*$", lines[i])
+        if m:
+            tag_seen = m.group(1)
+            break
+    if tag_seen != new_tag:
+        return f"release_tag is {tag_seen!r}, expected {new_tag!r}"
+    assets = map_section(lines, block, "asset")
+    shas = map_section(lines, block, "sha256")
+    for arch in sorted(declared.get(platform, ())):
+        want = arches.get(platform, {}).get(arch)
+        if want is None:
+            return f"declared arch {platform}/{arch} missing from new release data"
+        asset, digest = want
+        if arch not in assets or arch not in shas:
+            return f"declared arch {platform}/{arch} lost its asset/sha256 line"
+        am = ARCH_RE.match(lines[assets[arch]])
+        sm = ARCH_RE.match(lines[shas[arch]])
+        if not am or am.group(2) != asset:
+            return f"{platform}/{arch} asset is {am.group(2) if am else None!r}, expected {asset!r}"
+        if not sm or sm.group(2) != digest:
+            return f"{platform}/{arch} sha256 does not match the new release digest"
+    return None
+
+
 def check_file(path, apply_changes, report):
     rel = os.path.relpath(path, ROOT)
     lines = open(path).read().splitlines(keepends=True)
@@ -374,7 +512,12 @@ def check_file(path, apply_changes, report):
             repo, tag = fields.get("repository"), fields.get("release_tag")
             if not repo or not tag:
                 continue
-            result, err = github_release_update(repo, tag)
+            declared = {platform: set(map_section(lines, block, "asset"))}
+            if not declared[platform]:
+                report.append((rel, platform, "github-release",
+                               f"SKIP {repo}@{tag}: no asset map to check against"))
+                continue
+            result, err = github_release_update(repo, tag, declared)
             if err:
                 report.append((rel, platform, "github-release", f"SKIP {repo}@{tag}: {err}"))
                 continue
@@ -383,7 +526,7 @@ def check_file(path, apply_changes, report):
             new_tag, arches = result
             report.append((rel, platform, "github-release",
                            f"UPDATE {repo}: {tag} -> {new_tag}"))
-            pending.append(("gh", platform, block, (new_tag, arches)))
+            pending.append(("gh", platform, block, (new_tag, arches, declared)))
         elif strategy in LATEST:
             field = ECO_FIELD[strategy]
             coord = fields.get(field)
@@ -397,6 +540,17 @@ def check_file(path, apply_changes, report):
                 continue
             if not latest or not newer(latest, pinned):
                 continue
+            if strategy == "npm":
+                try:
+                    allowed, reason = npm_bump_decision(name, latest)
+                except Exception as e:
+                    report.append((rel, platform, strategy,
+                                   f"SKIP {name}: engines check failed: {e}"))
+                    continue
+                if not allowed:
+                    report.append((rel, platform, strategy,
+                                   f"SKIP {name}: {pinned} -> {latest} refused: {reason}"))
+                    continue
             new_coord = "%s@%s" % (name, latest)
             report.append((rel, platform, strategy,
                            f"UPDATE {name}: {pinned} -> {latest}"))
@@ -406,29 +560,39 @@ def check_file(path, apply_changes, report):
     if not pending:
         return False
 
-    # Apply rewrites. For github-release, arches maps only cover the arches
-    # the new release could describe; declared arches missing from `arches`
-    # keep their old values and are reported.
+    # Apply rewrites. A github-release rewrite is staged on a scratch
+    # copy and verified before it lands: every declared arch must end
+    # up naming the new release's asset with the new release's digest,
+    # and release_tag must be the new tag. A rewrite that cannot prove
+    # that is refused whole — the previous behavior (bump the tag,
+    # keep old asset/sha for arches the picker missed) is what created
+    # the dead coordinates this guard exists to prevent.
     for kind, platform, block, payload in pending:
         if kind == "eco":
             field, new_coord = payload
             changed |= rewrite_coordinate(lines, block, field, new_coord)
             continue
-        new_tag, arches = payload
-        changed |= rewrite_scalar(lines, block, "release_tag", new_tag)
-        assets = map_section(lines, block, "asset")
-        shas = map_section(lines, block, "sha256")
+        new_tag, arches, declared = payload
+        scratch = list(lines)
+        rewrite_scalar(scratch, block, "release_tag", new_tag)
+        assets = map_section(scratch, block, "asset")
+        shas = map_section(scratch, block, "sha256")
         for arch, (asset, digest) in arches.get(platform, {}).items():
             if arch in assets:
                 i = assets[arch]
-                m = re.match(r"^(\s+%s:\s*)(\S+?)([ \t]*)$" % arch, lines[i].rstrip("\n"))
+                m = re.match(r"^(\s+%s:\s*)(\S+?)([ \t]*)$" % arch, scratch[i].rstrip("\n"))
                 if m:
-                    lines[i] = "%s%s%s\n" % (m.group(1), asset, m.group(3) or "")
-                    changed = True
+                    scratch[i] = "%s%s%s\n" % (m.group(1), asset, m.group(3) or "")
             if arch in shas:
                 i = shas[arch]
-                lines[i] = re.sub(r":\s*\S+", ": " + digest, lines[i], count=1)
-                changed = True
+                scratch[i] = re.sub(r":\s*\S+", ": " + digest, scratch[i], count=1)
+        err = verify_gh_rewrite(scratch, block, platform, new_tag, arches, declared)
+        if err:
+            report.append((rel, platform, "github-release",
+                           f"SKIP rewrite refused: {err}"))
+            continue
+        lines[:] = scratch
+        changed = True
 
     if apply_changes and changed:
         # Never write a manifest the catalog cannot parse. The 2026-12-04
