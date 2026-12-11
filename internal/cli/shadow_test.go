@@ -182,6 +182,29 @@ func TestDoctorReportsPathShadowingAsWarning(t *testing.T) {
 	}
 }
 
+// binOnPath must mirror env.sh's guarded PATH entries: a destination
+// directory already on PATH keeps its position. Unconditional prepending
+// reconstructed a resolution order no shell sees and masked real shadowing
+// (doctor resolved /usr/bin/tailscale ahead of /opt/hatch/bin/tailscale
+// because the npm destination /usr/bin had been moved to the front).
+func TestWithBinOnPathLeavesPresentDirectoriesInPlace(t *testing.T) {
+	t.Setenv("PATH", "/opt/hatch/bin:/usr/bin:/bin")
+	restore := withBinOnPath("/usr/bin")
+	if got := os.Getenv("PATH"); got != "/opt/hatch/bin:/usr/bin:/bin" {
+		t.Errorf("PATH = %q; a directory already on PATH must not move", got)
+	}
+	restore()
+
+	restore = withBinOnPath("/home/user/go/bin")
+	if got := os.Getenv("PATH"); got != "/home/user/go/bin:/opt/hatch/bin:/usr/bin:/bin" {
+		t.Errorf("PATH = %q; an absent directory must be prepended so verify can find its binaries", got)
+	}
+	restore()
+	if got := os.Getenv("PATH"); got != "/opt/hatch/bin:/usr/bin:/bin" {
+		t.Errorf("PATH after restore = %q, want the original", got)
+	}
+}
+
 // The negative control: the same machine without the impostor produces no
 // path-shadow finding. A doctor that always says "shadowed" would pass the
 // test above.

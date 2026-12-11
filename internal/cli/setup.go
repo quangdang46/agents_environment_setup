@@ -1119,6 +1119,20 @@ func printFailureReport(app *App, sum summaryOutput) {
 // nothing else in the type system would notice.
 func withBinOnPath(dir string) func() {
 	old, had := os.LookupEnv("PATH")
+	// A directory already on PATH is left where it is. env.sh's PATH entries
+	// are guarded the same way (`case ":$PATH:"`), so prepending here would
+	// reconstruct a resolution order no shell ever sees — and would mask
+	// PATH shadowing: with the npm destination /usr/bin unconditionally
+	// prepended, doctor resolved /usr/bin/tailscale ahead of the impostor
+	// at /opt/hatch/bin/tailscale and reported no shadow, while every shell
+	// on the machine resolves the impostor first. Presence does not need
+	// the prepend (the directory is already searchable); only absent
+	// directories do.
+	for _, p := range filepath.SplitList(old) {
+		if p == dir {
+			return func() {}
+		}
+	}
 	if err := os.Setenv("PATH", dir+string(os.PathListSeparator)+old); err != nil {
 		return func() {}
 	}
