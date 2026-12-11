@@ -632,8 +632,10 @@ main() {
 
     if [ "$MODE" = "yes" ]; then
         # In `curl | sh`, stdin is the script pipe, already consumed. All
-        # interaction must go through the terminal device itself.
-        if ! (exec 3<>"$TTY_PATH") 2>/dev/null; then
+        # interaction must go through the terminal device itself. Probe
+        # with a read-open: `<>` would CREATE a missing path and report a
+        # phantom terminal.
+        if [ ! -e "$TTY_PATH" ] || ! (exec 3<"$TTY_PATH") 2>/dev/null || [ ! -w "$TTY_PATH" ]; then
             die_code 2 "--yes needs a terminal, but $TTY_PATH is not available. For automation use --non-interactive instead."
         fi
     fi
@@ -661,17 +663,30 @@ main() {
 
     ASSET="aes-$VERSION-$OS-$ARCH.tar.gz"
 
+    # Match on the asset filename, not on line order: checksums.txt covers
+    # every asset in the release and only one of them is ours.
+    EXPECTED=$(awk -v want="$ASSET" '{ sub(/\r$/, "", $2) } $2 == want || $2 == "*"want { print $1; exit }' "$TMP/checksums.txt")
+    [ -n "$EXPECTED" ] || die_code 3 "no checksum listed for $ASSET in checksums.txt; refusing to install an unverified binary"
+
     # Skip-if-current: a rerun on a finished machine should be fast and
-    # should not depend on the network for this step. The existing binary
-    # still has to prove it is aes at the requested version.
+    # should not depend on the network for this step. Version alone is not
+    # enough to skip — a re-released or tampered binary can report the
+    # right version with the wrong bytes — so the tarball digest recorded
+    # at install time must also match the published checksum. Installs
+    # made before the digest was recorded simply reinstall once.
     CURRENT=""
     if [ -x "$DEST" ] && [ ! -L "$DEST" ]; then
         CURRENT=$(binary_version "$DEST" 2>/dev/null || printf '')
     fi
     SKIP_DOWNLOAD=0
     if [ -n "$CURRENT" ] && [ "$CURRENT" = "$VERSION" ]; then
-        SKIP_DOWNLOAD=1
-        log "    aes $VERSION is already installed at $DEST"
+        _recorded=$(cat "$PREFIX/.bootstrap-digest" 2>/dev/null || printf '')
+        if [ "$_recorded" = "$EXPECTED" ]; then
+            SKIP_DOWNLOAD=1
+            log "    aes $VERSION is already installed at $DEST"
+        else
+            log "    installed aes $VERSION does not match the published checksum; reinstalling"
+        fi
     elif [ -n "$CURRENT" ] && is_numeric_version "$VERSION" && is_numeric_version "$CURRENT" && ver_lt "$VERSION" "$CURRENT"; then
         log "    warning: downgrading aes from $CURRENT to $VERSION (explicitly pinned)"
     fi
@@ -682,10 +697,6 @@ main() {
             || die_code 1 "download failed: $ASSET (is version '$VERSION' published, and is the network reachable?)"
 
         step "verifying checksum"
-        # Match on the asset filename, not on line order: checksums.txt covers
-        # every asset in the release and only one of them is ours.
-        EXPECTED=$(awk -v want="$ASSET" '{ sub(/\r$/, "", $2) } $2 == want || $2 == "*"want { print $1; exit }' "$TMP/checksums.txt")
-        [ -n "$EXPECTED" ] || die_code 3 "no checksum listed for $ASSET in checksums.txt; refusing to install an unverified binary"
         verify_checksum "$TMP/aes.tar.gz" "$EXPECTED"
 
         step "extracting"
@@ -730,6 +741,7 @@ main() {
             die_code 6 "installed binary failed verification; no aes was left in place"
         fi
         [ -n "$BAK" ] && rm -f "$BAK"
+        printf '%s\n' "$EXPECTED" > "$PREFIX/.bootstrap-digest"
     fi
 
     step "verifying installation"
