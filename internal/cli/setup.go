@@ -74,6 +74,14 @@ type toolResult struct {
 	// probe the same way. It never serializes; it exists so the
 	// deferred pass cannot retry it into a loop.
 	ProbeBroken bool `json:"-"`
+	// ProbeFailed marks a failure whose post-install version probe
+	// ran and exited non-zero: the installed binary is broken, and
+	// reinstalling the same bytes produces the same verdict. It
+	// never serializes; it exists so the deferred pass decides
+	// from the failure's shape rather than from its error text,
+	// whose embedded paths carry digits ("429", "503") that the
+	// transient needles read as HTTP statuses.
+	ProbeFailed bool `json:"-"`
 }
 
 // smokeCheck records one tool's post-install line. It is confirmation, not a
@@ -761,7 +769,13 @@ func (r *setupRun) deferredPass(ctx context.Context, actions []resolver.Action, 
 		retry := false
 		switch res.Status {
 		case outcomeFailed:
-			retry = !res.NeedsPrivilege && !res.Drifted && !res.ProbeBroken &&
+			// A probe that ran and exited non-zero is a verdict
+			// about the binary, not a hiccup: the same install
+			// answers it the same way, so the text needles below
+			// never get to call it transient. They match against
+			// error text that embeds absolute paths, where a temp
+			// directory's digits read as an HTTP 429.
+			retry = !res.NeedsPrivilege && !res.Drifted && !res.ProbeBroken && !res.ProbeFailed &&
 				(installer.IsTransient(errors.New(res.Error)) || isNetworkError(res.Error))
 		case outcomeSkippedBlocked:
 			retry = blockedDependency(r.rc, a.Tool, results) == ""
@@ -1222,6 +1236,7 @@ func setupOneInner(ctx context.Context, run *setupRun, a resolver.Action, onStar
 		}
 		res.Status = outcomeFailed
 		res.Version = after.Version
+		res.ProbeFailed = after.ProbeFailed
 		if res.Error == "" {
 			// A binary that cannot be executed at all is a different fact
 			// from one that runs and prints the wrong version, and the
