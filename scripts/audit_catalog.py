@@ -32,12 +32,23 @@ Usage:
     python3 scripts/audit_catalog.py --engines  # also check npm engines
     python3 scripts/audit_catalog.py --only wrangler --engines-all
                                                 # engines over every npm pin
+    python3 scripts/audit_catalog.py --members  # full audit + archives
 
 The scoped forms exist for the CI gate: a catalog PR proves the tools it
 touched, at the pins it declares, without paying for the whole catalog —
 and a PR that moves the `node` tool's floor re-proves every npm pin
 against the new floor (--engines-all), because that is the change that
 can break tools it did not touch.
+
+Scoped audits also open the archives: a digest match proves the
+manifest describes the bytes, not that it describes the right bytes.
+atuin's amd64 coordinates named the server asset with the server
+archive's own sha256 — every digest check passed, and every install
+died on "archive does not contain the expected binary". A scoped run
+downloads each in-scope asset and asserts the archive contains a
+regular file with the expected binary's name (the manifest `binary:`
+map, else the tool name); bare-executable assets are noted and
+skipped. Full audits do the same with --members.
 
 Requires `gh` on PATH and authenticated (or GH_TOKEN/GITHUB_TOKEN set).
 Exits 1 when any coordinate is wrong, 2 when the audit could not measure
@@ -272,8 +283,8 @@ def gh_ready():
     return None
 
 
-def release_assets(repo, tag, cache):
-    """{asset: digest} for a release, None when the tag does not exist.
+def _release_json(repo, tag, cache):
+    """The release payload for (repo, tag), None when the tag is absent.
 
     Raises AuditApiError for every other failure — auth, rate limit,
     network, malformed JSON — so the caller can abort instead of
@@ -300,10 +311,91 @@ def release_assets(repo, tag, cache):
                 raise AuditApiError(
                     f"gh api repos/{repo}/releases/tags/{tag} returned "
                     f"unparseable output: {e}") from e
-    rel = cache[key]
+    return cache[key]
+
+
+def release_assets(repo, tag, cache):
+    """{asset: digest} for a release, None when the tag does not exist."""
+    rel = _release_json(repo, tag, cache)
     if rel is None:
         return None
     return {a["name"]: a.get("digest", "") for a in rel.get("assets", [])}
+
+
+def release_download_urls(repo, tag, cache):
+    """{asset: browser_download_url}, {} when the tag does not exist."""
+    rel = _release_json(repo, tag, cache)
+    if rel is None:
+        return {}
+    return {a["name"]: a.get("browser_download_url", "")
+            for a in rel.get("assets", [])}
+
+
+_binary_cache = {}
+
+
+def expected_binary(tool_id, os_name, arch):
+    """The filename the installer looks for inside the tool's archive.
+
+    The manifest's per-arch `binary:` map wins; the tool name is the
+    fallback — Action.binaryName's two sources, in its order.
+    """
+    if tool_id not in _binary_cache:
+        path = os.path.join(ROOT, *tool_id.split("/"), "tool.yaml")
+        text = open(path).read()
+        m = re.search(r"^name:\s*(\S+)", text, re.M)
+        name = m.group(1) if m else tool_id.rsplit("/", 1)[-1]
+        per_os = {}
+        for pm in PLATFORM_BLOCK.finditer(text):
+            bins = dict(ARCH_ENTRY.findall(section(pm.group(2), "binary")))
+            assets = dict(ARCH_ENTRY.findall(section(pm.group(2), "asset")))
+            per_os[pm.group(1)] = {a: bins.get(a, name) for a in assets}
+        _binary_cache[tool_id] = per_os
+    return _binary_cache[tool_id][os_name][arch]
+
+
+def member_check(rows, cache):
+    """Archive-member verdicts for coordinates present upstream.
+
+    rows are coordinates whose asset exists at the pinned tag. Each
+    asset is downloaded and opened: the archive must contain a
+    regular file whose basename is the expected binary, mirroring
+    the installer's extraction. Returns (missing, bare, checked):
+    missing is [(row, want, detail)] for archives without the binary
+    or unreadable as archives, bare is [row] for bare executables
+    (no member list exists; the installer installs the bytes as-is).
+    A download failure raises AuditApiError — a gate that cannot
+    fetch the bytes measured nothing and must say so.
+    """
+    missing, bare, checked = [], [], 0
+    seen = {}
+    for row in rows:
+        tool, os_name, arch, repo, tag, asset, _declared = row
+        want = expected_binary(tool, os_name, arch)
+        key = (repo, tag, asset, want)
+        if key not in seen:
+            url = release_download_urls(repo, tag, cache).get(asset) or \
+                f"https://github.com/{repo}/releases/download/{tag}/{asset}"
+            try:
+                data = _updater.fetch_asset_bytes(url)
+            except Exception as e:  # noqa: BLE001 - any fetch failure is unmeasured
+                raise AuditApiError(
+                    f"downloading {asset} from {repo}@{tag} failed: {e}") from e
+            try:
+                seen[key] = _updater.archive_contains_binary(data, want)
+            except _updater.ArchiveUnreadable as e:
+                seen[key] = e
+        verdict = seen[key]
+        checked += 1
+        if verdict is None:
+            bare.append(row)
+        elif isinstance(verdict, _updater.ArchiveUnreadable):
+            missing.append((row, want, str(verdict)))
+        elif not verdict:
+            missing.append((row, want,
+                            "archive contains no regular file named "
+                            f"{want!r}"))
+    return missing, bare, checked
 
 
 def parse_only(argv):
@@ -341,6 +433,7 @@ def main():
             print(f"audit aborted: {not_ready}", file=sys.stderr)
             return 2
     bad = 0
+    present = []
 
     for tool, os_name, arch, repo, tag, asset, declared in rows:
         try:
@@ -361,12 +454,42 @@ def main():
                 print(f"ASSET-MISSING {tool:34s} {os_name}/{arch}  {asset!r} "
                       f"is not in {repo}@{tag}")
             bad += 1
-        elif actual != declared:
+            continue
+        present.append((tool, os_name, arch, repo, tag, asset, declared))
+        if actual != declared:
             if not quiet:
                 print(f"SHA-WRONG     {tool:34s} {os_name}/{arch}  {asset}")
                 print(f"               declared {declared}")
                 print(f"               upstream {actual}")
             bad += 1
+
+    # Archive-member check: the digest proves the manifest describes
+    # the bytes; opening the archive proves it describes the RIGHT
+    # bytes. atuin's server asset passed every digest check while
+    # containing no `atuin` at all. Runs for scoped (--only) audits —
+    # the CI gate proves the tools a PR touched, contents included —
+    # and for full audits that ask with --members.
+    check_members = only is not None or "--members" in sys.argv
+    members_bad = 0
+    members_checked = 0
+    if check_members and present:
+        try:
+            missing, bare, members_checked = member_check(present, cache)
+        except AuditApiError as e:
+            print(f"API-ERROR     {e}", file=sys.stderr)
+            print("audit aborted: archive contents were not measured; "
+                  "fix the failure and re-run", file=sys.stderr)
+            return 2
+        for (tool, os_name, arch, repo, tag, asset, _d), want, detail in missing:
+            members_bad += 1
+            if not quiet:
+                print(f"BINARY-MISSING {tool:33s} {os_name}/{arch}  {asset}")
+                print(f"               {detail}")
+        if bare and not quiet:
+            print(f"\nBARE-ASSET    {len(bare)} asset(s) are bare executables "
+                  f"(no archive members to check):")
+            for tool, os_name, arch, repo, tag, asset, _d in bare:
+                print(f"               {tool} {os_name}/{arch} {asset}")
 
     if loose and not quiet:
         print(f"\nUNPINNED      {len(loose)} github-release target(s) with no "
@@ -398,10 +521,13 @@ def main():
                 print(f"               {tool_id} {os_name} {pkg}")
 
     print(f"coordinates: {len(rows)}  mismatches: {bad}  unpinned: {len(loose)}")
+    if check_members:
+        print(f"archive members: checked {members_checked}  "
+              f"missing binary: {members_bad}")
     if check_engines:
         print(f"npm pins: {len(pins)}  engines violations: {engines_bad}  "
               f"unpinned: {len(npm_loose)}")
-    return 1 if (bad or engines_bad or npm_loose) else 0
+    return 1 if (bad or members_bad or engines_bad or npm_loose) else 0
 
 
 if __name__ == "__main__":

@@ -32,13 +32,16 @@ information for a PR, not a build failure. The scheduled workflow turns a
 non-empty report into a pull request.
 """
 
+import io
 import json
 import os
 import re
 import sys
+import tarfile
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools")
 
@@ -150,7 +153,19 @@ def release_for(repo, tag):
     return _release_cache[key]
 
 
-def pick_asset(assets, platform, arch):
+def pick_asset_candidates(assets, platform, arch):
+    """Every asset name matching the arch tokens, best first.
+
+    Order is the historical pick_asset order — archives before bare
+    executables, arch tokens in ARCH_TOKENS order, release order
+    within a token — so candidates[0] is what pick_asset always
+    returned. The full list exists because a token match is not proof
+    of payload: atuin publishes atuin-server-x86_64-unknown-linux-gnu
+    beside atuin-x86_64-unknown-linux-gnu, both match the linux/amd64
+    token, and release order put the server first. The archive-member
+    check below walks this list until an asset actually contains the
+    binary the manifest expects.
+    """
     names = [a["name"] for a in assets]
     archives = [n for n in names if n.lower().endswith(ARCH_SUFFIX)]
     # Bare executables: a release asset that is the binary itself (hex
@@ -161,13 +176,20 @@ def pick_asset(assets, platform, arch):
             if n not in archives
             and not n.lower().endswith(NON_ASSET_SUFFIX)
             and "checksum" not in n.lower()]
+    out = []
     for candidates in (archives, bare):
         for token in ARCH_TOKENS[(platform, arch)]:
             for name in candidates:
                 low = name.lower()
-                if token in low and not _wrong_platform(low, platform):
-                    return name
-    return None
+                if token in low and not _wrong_platform(low, platform) \
+                        and name not in out:
+                    out.append(name)
+    return out
+
+
+def pick_asset(assets, platform, arch):
+    candidates = pick_asset_candidates(assets, platform, arch)
+    return candidates[0] if candidates else None
 
 
 def _wrong_platform(name, platform):
@@ -194,7 +216,108 @@ def asset_digest(assets, name):
         return None
 
 
-def github_release_update(repo, current_tag, declared):
+# --------------------------------------------------------------------------
+# archive-member verification
+#
+# A coordinate can be internally consistent and still install nothing:
+# atuin's amd64 assets named atuin-server-*.tar.gz with the server
+# archive's own sha256, so the digest gate passed and every install
+# died at "archive does not contain the expected binary". The digest
+# proves the bytes are the ones the manifest describes; only opening
+# the archive proves the manifest describes the right bytes. The
+# functions here mirror internal/installer/archive.go: format is
+# sniffed from content (zip, then xz, then bare executable, else
+# gzip-tar), and the expected binary must appear as a regular file
+# whose basename matches — a symlink member does not count, because
+# the installer's tar path requires TypeReg.
+# --------------------------------------------------------------------------
+
+class ArchiveUnreadable(Exception):
+    """Asset bytes claim to be an archive the installer cannot unpack."""
+
+
+_EXECUTABLE_MAGICS = (
+    b"\x7fELF",                    # ELF
+    b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf",  # Mach-O 32/64 BE
+    b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe",  # Mach-O 32/64 LE
+    b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca",  # Mach-O universal
+    b"#!/bin", b"#!/usr", b"#!/bas",          # shebang scripts
+)
+
+
+def sniff_asset_kind(head):
+    """'zip' | 'xz' | 'gz' | 'bare' | 'unknown', from the first bytes."""
+    if head[:2] == b"PK":
+        return "zip"
+    if head[:6] == b"\xfd7zXZ\x00":
+        return "xz"
+    for magic in _EXECUTABLE_MAGICS:
+        if head[:len(magic)] == magic:
+            return "bare"
+    if head[:2] == b"\x1f\x8b":
+        return "gz"
+    return "unknown"
+
+
+def archive_member_names(data):
+    """Regular-file member names of an asset, or None for a bare binary.
+
+    None means the asset IS the executable (the installer installs it
+    as-is under the expected name), so there is no member list to
+    check. Raises ArchiveUnreadable for bytes the installer would
+    also refuse: a corrupt zip/xz, or a gzip stream that is not a
+    tar — those coordinates cannot install and must not read as a
+    pass.
+    """
+    kind = sniff_asset_kind(data[:32])
+    if kind == "bare":
+        return None
+    if kind == "zip":
+        try:
+            zf = zipfile.ZipFile(io.BytesIO(data))
+            return [i.filename for i in zf.infolist() if not i.is_dir()]
+        except (zipfile.BadZipFile, RuntimeError) as e:
+            raise ArchiveUnreadable(f"unreadable zip: {e}") from e
+    if kind in ("xz", "gz"):
+        mode = "r:xz" if kind == "xz" else "r:gz"
+        try:
+            tf = tarfile.open(fileobj=io.BytesIO(data), mode=mode)
+            return [m.name for m in tf.getmembers() if m.isfile()]
+        except (tarfile.TarError, EOFError, OSError) as e:
+            raise ArchiveUnreadable(f"unreadable {kind} tar: {e}") from e
+    raise ArchiveUnreadable(
+        f"unrecognized asset content (head {data[:8].hex()}); the "
+        f"installer would refuse these bytes as a corrupt gzip")
+
+
+def archive_contains_binary(data, want):
+    """True/False, or None when the asset is a bare executable.
+
+    The match is on the member basename, so a version-directory
+    wrapper ("atuin-1.0-linux/atuin") counts, exactly as in the
+    installer.
+    """
+    names = archive_member_names(data)
+    if names is None:
+        return None
+    return any(n.rsplit("/", 1)[-1] == want for n in names)
+
+
+def fetch_asset_bytes(url):
+    """Download a release asset's bytes."""
+    req = urllib.request.Request(url, headers={"User-Agent": "aes-catalog-updater"})
+    with urllib.request.urlopen(req, timeout=180) as r:
+        return r.read()
+
+
+def asset_download_url(assets, name, repo, tag):
+    for a in assets:
+        if a.get("name") == name and a.get("browser_download_url"):
+            return a["browser_download_url"]
+    return f"https://github.com/{repo}/releases/download/{tag}/{name}"
+
+
+def github_release_update(repo, current_tag, declared, binaries=None):
     """Return (new_tag, {platform: {arch: (asset, sha256)}}) for the newer
     release, or None when upstream has not moved.
 
@@ -205,6 +328,17 @@ def github_release_update(repo, current_tag, declared):
     release is how the 2026-12-04 bot commit produced six dead
     coordinates (lazygit/hex 404, br stale sha): the manifest then
     describes bytes that do not exist at the tag it names.
+
+    `binaries` is {platform: {arch: expected_binary}} — the filename
+    the installer will look for inside the archive (the manifest's
+    `binary:` map, else the tool name). When given, a candidate asset
+    must also PROVE it contains that binary before the bump is
+    written: token-matching asset names are walked in pick order, the
+    first whose archive contains the binary wins, and a tool where no
+    candidate qualifies is skipped whole. Without this, the picker
+    happily re-pins atuin's server asset on every bump — right arch
+    token, right digest, wrong payload. When `binaries` is None the
+    member check is skipped (unit tests for the older guards).
     """
     try:
         latest = gh_latest_tag(repo)
@@ -222,15 +356,48 @@ def github_release_update(repo, current_tag, declared):
     out = {}
     for platform, arches in declared.items():
         for arch in sorted(arches):
-            name = pick_asset(assets, platform, arch)
-            if not name:
+            candidates = pick_asset_candidates(assets, platform, arch)
+            if not candidates:
                 return None, (f"declared arch {platform}/{arch} has no matching "
                               f"asset in {latest}; not bumping {current_tag}")
-            digest = asset_digest(assets, name)
-            if not digest:
-                return None, (f"{platform}/{arch}: no checksum for {name} in "
-                              f"{latest}; not bumping {current_tag}")
-            out.setdefault(platform, {})[arch] = (name, digest)
+            if binaries is None:
+                name = candidates[0]
+                digest = asset_digest(assets, name)
+                if not digest:
+                    return None, (f"{platform}/{arch}: no checksum for {name} in "
+                                  f"{latest}; not bumping {current_tag}")
+                out.setdefault(platform, {})[arch] = (name, digest)
+                continue
+            want = binaries.get(platform, {}).get(arch)
+            chosen = None
+            tried = []
+            for name in candidates:
+                digest = asset_digest(assets, name)
+                if not digest:
+                    tried.append(f"{name} (no checksum)")
+                    continue
+                url = asset_download_url(assets, name, repo, latest)
+                try:
+                    data = fetch_asset_bytes(url)
+                except Exception as e:  # noqa: BLE001 - unproven is unproven
+                    return None, (f"{platform}/{arch}: could not download {name} "
+                                  f"from {latest} to prove its contents ({e}); "
+                                  f"not bumping {current_tag}")
+                try:
+                    contains = archive_contains_binary(data, want)
+                except ArchiveUnreadable as e:
+                    tried.append(f"{name} ({e})")
+                    continue
+                if contains is False:
+                    tried.append(f"{name} (no {want!r} member)")
+                    continue
+                chosen = (name, digest)
+                break
+            if chosen is None:
+                return None, (f"{platform}/{arch}: no asset in {latest} contains "
+                              f"the expected binary {want!r} (tried "
+                              f"{'; '.join(tried)}); not bumping {current_tag}")
+            out.setdefault(platform, {})[arch] = chosen
     if not out:
         return None, f"release {latest} has no matching archives"
     return (latest, out), None
@@ -499,6 +666,27 @@ def verify_gh_rewrite(lines, block, platform, new_tag, arches, declared):
     return None
 
 
+def manifest_binaries(lines, block, declared_arches):
+    """{arch: expected binary} for one platform block.
+
+    The manifest's `binary:` map wins per arch; the tool name is the
+    fallback — the same two sources, in the same order, as
+    Action.binaryName in internal/installer.
+    """
+    name = None
+    for line in lines:
+        m = re.match(r"^name:\s*(\S+)\s*$", line)
+        if m:
+            name = m.group(1)
+            break
+    declared_bins = {}
+    for arch, idx in map_section(lines, block, "binary").items():
+        am = ARCH_RE.match(lines[idx])
+        if am:
+            declared_bins[arch] = am.group(2)
+    return {arch: declared_bins.get(arch, name) for arch in declared_arches}
+
+
 def check_file(path, apply_changes, report):
     rel = os.path.relpath(path, ROOT)
     lines = open(path).read().splitlines(keepends=True)
@@ -517,7 +705,9 @@ def check_file(path, apply_changes, report):
                 report.append((rel, platform, "github-release",
                                f"SKIP {repo}@{tag}: no asset map to check against"))
                 continue
-            result, err = github_release_update(repo, tag, declared)
+            binaries = {platform: manifest_binaries(lines, block,
+                                                    declared[platform])}
+            result, err = github_release_update(repo, tag, declared, binaries)
             if err:
                 report.append((rel, platform, "github-release", f"SKIP {repo}@{tag}: {err}"))
                 continue

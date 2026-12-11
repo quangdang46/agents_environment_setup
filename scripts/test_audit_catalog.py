@@ -14,14 +14,26 @@ Run: python3 -m unittest scripts.test_audit_catalog -v
   or: python3 scripts/test_audit_catalog.py
 """
 
+import io
 import os
 import sys
+import tarfile
 import tempfile
 import unittest
 import urllib.error
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import audit_catalog as audit  # noqa: E402
+
+
+def tar_gz(members):
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for name, content in members.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(content)
+            tf.addfile(info, io.BytesIO(content))
+    return buf.getvalue()
 
 GOOD_SHA = "a" * 64
 SHORT_SHA = "b" * 63
@@ -70,6 +82,13 @@ class FixtureCatalog(unittest.TestCase):
             name="pi", coord='"@earendil-works/pi-coding-agent@1.9.0"'))
         self._write("infra", "loose", NPM_TOOL.format(
             name="loose", coord="loose-pkg"))
+        self._write("shell", "atuin", GITHUB_RELEASE.format(
+            name="atuin", sha=GOOD_SHA, arm_sha=GOOD_SHA))
+        self._write("search", "ripgrep", GITHUB_RELEASE.format(
+            name="ripgrep", sha=GOOD_SHA, arm_sha=GOOD_SHA).replace(
+                "    sha256:", "    binary:\n      amd64: rg\n      arm64: rg\n    sha256:"))
+        audit._binary_cache.clear()
+        self.addCleanup(audit._binary_cache.clear)
         self._old_root = audit.ROOT
         audit.ROOT = self.root
         self.addCleanup(setattr, audit, "ROOT", self._old_root)
@@ -165,6 +184,74 @@ class EnginesTest(FixtureCatalog):
         audit._updater.npm_engines_node = boom
         with self.assertRaises(audit.AuditApiError):
             audit.engines_violations(list(audit.npm_pins({"wrangler"})))
+
+
+class ExpectedBinaryTest(FixtureCatalog):
+    def test_tool_name_is_the_fallback(self):
+        self.assertEqual(audit.expected_binary("shell/atuin", "linux", "amd64"),
+                         "atuin")
+
+    def test_binary_map_wins_over_tool_name(self):
+        # ripgrep ships `rg`; the installer looks for the map entry,
+        # so the gate must too.
+        self.assertEqual(audit.expected_binary("search/ripgrep", "linux", "arm64"),
+                         "rg")
+
+
+class MemberCheckTest(FixtureCatalog):
+    """The check the atuin server asset needed: digest-clean, payload-wrong."""
+
+    def setUp(self):
+        super().setUp()
+        self._old_fetch = audit._updater.fetch_asset_bytes
+        self._old_urls = audit.release_download_urls
+        self.addCleanup(setattr, audit._updater, "fetch_asset_bytes", self._old_fetch)
+        self.addCleanup(setattr, audit, "release_download_urls", self._old_urls)
+        audit.release_download_urls = lambda repo, tag, cache: {}
+
+    def _rows(self, only):
+        return list(audit.coordinates(only))
+
+    def test_archive_without_binary_is_missing(self):
+        audit._updater.fetch_asset_bytes = lambda url: tar_gz(
+            {"atuin-server-x86_64/atuin-server": b"s"})
+        missing, bare, checked = audit.member_check(self._rows({"atuin"}), {})
+        self.assertEqual(checked, 2)
+        self.assertEqual(len(missing), 2)
+        self.assertEqual(missing[0][1], "atuin")
+        self.assertIn("no regular file named 'atuin'", missing[0][2])
+        self.assertEqual(bare, [])
+
+    def test_archive_with_binary_passes(self):
+        audit._updater.fetch_asset_bytes = lambda url: tar_gz(
+            {"atuin-x86_64/atuin": b"c"})
+        missing, bare, checked = audit.member_check(self._rows({"atuin"}), {})
+        self.assertEqual((missing, bare, checked), ([], [], 2))
+
+    def test_binary_map_name_is_what_is_asserted(self):
+        audit._updater.fetch_asset_bytes = lambda url: tar_gz({"rg": b"x"})
+        missing, bare, checked = audit.member_check(self._rows({"ripgrep"}), {})
+        self.assertEqual(missing, [])
+
+    def test_bare_executable_is_noted_not_failed(self):
+        audit._updater.fetch_asset_bytes = lambda url: b"\x7fELF" + b"\0" * 64
+        missing, bare, checked = audit.member_check(self._rows({"atuin"}), {})
+        self.assertEqual(missing, [])
+        self.assertEqual(len(bare), 2)
+
+    def test_unreadable_archive_is_missing_not_a_pass(self):
+        audit._updater.fetch_asset_bytes = lambda url: b"garbage bytes"
+        missing, bare, checked = audit.member_check(self._rows({"atuin"}), {})
+        self.assertEqual(len(missing), 2)
+        self.assertIn("unrecognized asset content", missing[0][2])
+
+    def test_download_failure_aborts_instead_of_passing(self):
+        def boom(url):
+            raise OSError("cdn unreachable")
+
+        audit._updater.fetch_asset_bytes = boom
+        with self.assertRaises(audit.AuditApiError):
+            audit.member_check(self._rows({"atuin"}), {})
 
 
 if __name__ == "__main__":
