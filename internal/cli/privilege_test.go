@@ -23,12 +23,12 @@ import (
 // is the only way to assert I14's ordering: the batch printed BEFORE
 // the first privileged process exists.
 type aptHarness struct {
-	app     *App
-	home    string
-	binDir  string
-	stdout  *bytes.Buffer
-	stderr  *bytes.Buffer
-	pkg     *installer.PackageInstaller
+	app    *App
+	home   string
+	binDir string
+	stdout *bytes.Buffer
+	stderr *bytes.Buffer
+	pkg    *installer.PackageInstaller
 
 	mu           sync.Mutex
 	privileged   []string

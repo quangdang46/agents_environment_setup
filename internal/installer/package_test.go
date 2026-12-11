@@ -44,8 +44,8 @@ func (r *recorder) installers() (unpriv, priv func(context.Context, string) (exe
 // the lock timeout are part of the contract: a one-command run cannot
 // answer debconf dialogs, and a busy dpkg lock is not a broken machine.
 const (
-	aptUpdateCmd  = "env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get -o DPkg::Lock::Timeout=120 update"
-	aptInstallJQ  = "env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get -o DPkg::Lock::Timeout=120 install -y jq"
+	aptUpdateCmd = "env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get -o DPkg::Lock::Timeout=120 update"
+	aptInstallJQ = "env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get -o DPkg::Lock::Timeout=120 install -y jq"
 )
 
 // findCall returns the first recorded command containing substr.

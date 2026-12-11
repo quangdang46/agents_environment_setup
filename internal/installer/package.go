@@ -4,8 +4,8 @@ import (
 	"bufio"
 	"context"
 	"crypto/sha256"
-	"errors"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -811,7 +811,7 @@ func (p *PackageInstaller) EnsureAptUpdate(ctx context.Context, manual string) e
 		if _, ok := err.(*exec.PrivilegeError); ok {
 			return err
 		}
-		if !aptTransientOutput(res.Stdout + "\n" + res.Stderr) || attempt == len(aptRetryDelays)-1 {
+		if !aptTransientOutput(res.Stdout+"\n"+res.Stderr) || attempt == len(aptRetryDelays)-1 {
 			break
 		}
 		p.detail("apt-get update failed transiently; retrying")
