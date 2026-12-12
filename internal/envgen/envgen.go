@@ -234,7 +234,102 @@ func Generate(tools []Tool, home string) ([]byte, error) {
 	b.WriteString("# a missing or unreadable file leaves the shell working.\n")
 	q := shellQuote(aliasesPath)
 	b.WriteString("[ -f " + q + " ] && . " + q + "\n")
+
+	writeShellIntegration(&b, tools)
 	return b.Bytes(), nil
+}
+
+// shellIntegration is one tool whose value only exists once the shell
+// evaluates its init script: a binary on PATH gives the user no `z`
+// command, no starship prompt, no atuin Ctrl-R. Installing those tools
+// without wiring them in is a setup that reports success and changes
+// nothing the user can feel (retest round 4, measured on a clean
+// machine: `type z` not found in both shells after a full setup).
+//
+// The init command differs per shell, so each entry carries both
+// spellings; env.sh is sourced by bash and zsh alike and picks at
+// runtime. Fish is not linked by aes at all (loginShell refuses it),
+// so there is no fish spelling to carry.
+type shellIntegration struct {
+	tool string
+	bash string
+	zsh  string
+}
+
+// shellIntegrations is the fixed wiring order. It is not alphabetical
+// and not map order: atuin must come after fzf because both bind
+// Ctrl-R and the last binding wins — atuin is the history tool, fzf
+// keeps Ctrl-T/Alt-C. direnv's hook goes before atuin so atuin's
+// preexec sees the final PROMPT_COMMAND.
+var shellIntegrations = []shellIntegration{
+	{tool: "zoxide", bash: `eval "$(zoxide init bash)"`, zsh: `eval "$(zoxide init zsh)"`},
+	{tool: "starship", bash: `eval "$(starship init bash)"`, zsh: `eval "$(starship init zsh)"`},
+	// fzf's --bash/--zsh flags arrived in fzf 0.48; stderr is dropped
+	// so an older fzf found on PATH degrades to no bindings instead
+	// of an error on every shell start.
+	{tool: "fzf", bash: `eval "$(fzf --bash 2>/dev/null)"`, zsh: `eval "$(fzf --zsh 2>/dev/null)"`},
+	{tool: "direnv", bash: `eval "$(direnv hook bash)"`, zsh: `eval "$(direnv hook zsh)"`},
+	{tool: "atuin", bash: `eval "$(atuin init bash)"`, zsh: `eval "$(atuin init zsh)"`},
+}
+
+// writeShellIntegration appends the init block for whichever of the
+// integration tools are in the installed set. A tool that was not
+// installed contributes nothing: env.sh describes this machine, and
+// wiring a tool aes did not install would claim an environment that
+// was never set up. Each line is still guarded by `command -v` at
+// runtime, so deleting a binary later leaves a working shell rather
+// than an error per prompt.
+//
+// The whole block is interactive-only (`case $-`): env.sh is also
+// sourced from login profiles and by scripts, and prompt hooks have
+// no business in a non-interactive shell. The __AES_SHELL_INTEGRATION
+// guard makes re-sourcing a no-op — zoxide/atuin/direnv each append
+// to PROMPT_COMMAND or precmd hooks, so an unguarded second source
+// would stack duplicate hooks. The guard is set only inside the
+// interactive branch, so a profile that sources env.sh
+// non-interactively does not block the interactive rc from wiring up.
+//
+// The block is POSIX-shaped (case/if/command -v) so a dash login
+// shell reading .profile parses it and simply matches neither shell
+// branch.
+func writeShellIntegration(b *bytes.Buffer, tools []Tool) {
+	installed := make(map[string]bool, len(tools))
+	for _, t := range tools {
+		installed[t.Name] = true
+	}
+	var active []shellIntegration
+	for _, si := range shellIntegrations {
+		if installed[si.tool] {
+			active = append(active, si)
+		}
+	}
+	if len(active) == 0 {
+		return
+	}
+
+	b.WriteString("\n# Shell integration for installed tools (zoxide, starship, fzf,\n")
+	b.WriteString("# direnv, atuin): the init scripts that turn binaries on PATH\n")
+	b.WriteString("# into a working prompt, `z`, and history search. Interactive\n")
+	b.WriteString("# shells only, each tool guarded so a missing binary leaves\n")
+	b.WriteString("# the shell working, and wired once no matter how often this\n")
+	b.WriteString("# file is sourced. atuin is last on purpose: it and fzf both\n")
+	b.WriteString("# bind Ctrl-R, and atuin is the history tool.\n")
+	b.WriteString("case $- in\n")
+	b.WriteString("*i*)\n")
+	b.WriteString("  if [ -z \"${__AES_SHELL_INTEGRATION:-}\" ]; then\n")
+	b.WriteString("    __AES_SHELL_INTEGRATION=1\n")
+	b.WriteString("    if [ -n \"${ZSH_VERSION:-}\" ]; then\n")
+	for _, si := range active {
+		fmt.Fprintf(b, "      if command -v %s >/dev/null 2>&1; then %s; fi\n", si.tool, si.zsh)
+	}
+	b.WriteString("    elif [ -n \"${BASH_VERSION:-}\" ]; then\n")
+	for _, si := range active {
+		fmt.Fprintf(b, "      if command -v %s >/dev/null 2>&1; then %s; fi\n", si.tool, si.bash)
+	}
+	b.WriteString("    fi\n")
+	b.WriteString("  fi\n")
+	b.WriteString("  ;;\n")
+	b.WriteString("esac\n")
 }
 
 // pathEntries returns the deduplicated, sorted destination directories for

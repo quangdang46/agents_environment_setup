@@ -30,9 +30,46 @@ func TestShellRCPathsFallsBackToPasswd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("shellRCPaths with SHELL=\"\": %v", err)
 	}
-	want := []string{filepath.Join(home, ".zshrc"), filepath.Join(home, ".zprofile")}
-	if len(paths) != len(want) || paths[0] != want[0] || paths[1] != want[1] {
-		t.Errorf("paths = %v, want %v (the passwd login shell's rc files)", paths, want)
+	// Login shell (zsh, from passwd) first, then bash: both supported
+	// shells are linked so whichever one the user opens after setup
+	// finds the AES environment (retest round 4: bash-default user
+	// opening the catalog-installed zsh found nothing).
+	want := []string{
+		filepath.Join(home, ".zshrc"), filepath.Join(home, ".zprofile"),
+		filepath.Join(home, ".bashrc"), filepath.Join(home, ".profile"),
+	}
+	if len(paths) != len(want) {
+		t.Fatalf("paths = %v, want %v", paths, want)
+	}
+	for i := range want {
+		if paths[i] != want[i] {
+			t.Errorf("paths[%d] = %v, want %v (full: %v)", i, paths[i], want[i], paths)
+		}
+	}
+}
+
+// The mirror image: a bash login shell still gets the zsh rc files
+// linked, because the catalog installs zsh and the user may open it
+// first. Login shell's pair stays first for callers that report it.
+func TestShellRCPathsBashLoginStillLinksZsh(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SHELL", "/bin/bash")
+	t.Setenv("HOME", home)
+	paths, err := shellRCPaths()
+	if err != nil {
+		t.Fatalf("shellRCPaths: %v", err)
+	}
+	want := []string{
+		filepath.Join(home, ".bashrc"), filepath.Join(home, ".profile"),
+		filepath.Join(home, ".zshrc"), filepath.Join(home, ".zprofile"),
+	}
+	if len(paths) != len(want) {
+		t.Fatalf("paths = %v, want %v", paths, want)
+	}
+	for i := range want {
+		if paths[i] != want[i] {
+			t.Errorf("paths[%d] = %v, want %v (full: %v)", i, paths[i], want[i], paths)
+		}
 	}
 }
 

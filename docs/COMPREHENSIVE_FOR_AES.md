@@ -971,8 +971,24 @@ esac
 - Idempotent — sourcing twice is harmless
 - No timestamp in the body, so identical input yields byte-identical output
 - The header is the ownership marker: `envgen` refuses to write a file lacking it
-- **Never** writes `~/.zshrc`. `--link-shell` is a separate opt-in that appends a delimited
-  block after taking a backup:
+- Shell integration: for each of zoxide, starship, fzf, direnv, atuin that is in the
+  installed set, `env.sh` evaluates the tool's init script for the sourcing shell
+  (bash and zsh spellings, picked at runtime via `ZSH_VERSION`/`BASH_VERSION`).
+  A binary on PATH alone gives no `z` command, no prompt, no Ctrl-R history — wiring
+  is part of "installed" for these tools. The block is interactive-only
+  (`case $-`), each line guarded by `command -v` so a removed binary cannot break
+  shell startup, and wired once per shell (`__AES_SHELL_INTEGRATION`) so re-sourcing
+  never stacks duplicate prompt hooks. Order is fixed with atuin last: atuin and fzf
+  both bind Ctrl-R and the last binding wins; atuin is the history tool, fzf keeps
+  Ctrl-T/Alt-C. Tools not in the installed set are not wired. Fish is not linked
+  (unsupported shell), so there is no fish spelling.
+- **Never** writes `~/.zshrc` directly. `--link-shell` (and setup's link step) appends
+  a delimited block after taking a backup, to **both** supported shells' startup
+  files — login shell first, then the other shell's interactive + login rc. The
+  catalog installs zsh and bash, so whichever shell the user opens after setup must
+  find the environment; linking only the account shell left the other shell empty
+  after a successful setup (measured, retest round 4). An unsupported non-empty
+  `SHELL` (fish) still refuses rather than guessing:
 
 ```bash
 # >>> aes env >>>

@@ -1253,8 +1253,9 @@ func linkOneRC(app *App, rcPath, envPath string) error {
 // hand, so callers warn rather than fail the run.
 var ErrUnsupportedShell = errors.New("unsupported shell")
 
-// shellRCPaths returns the startup files for the user's login shell,
-// interactive rc first, login rc second.
+// shellRCPaths returns the startup files aes links: the login
+// shell's interactive rc and login rc first, then the other
+// supported shell's pair (see the both-shells rationale below).
 //
 // For bash the login file is the first of .bash_profile, .bash_login,
 // .profile that exists — bash reads exactly one of them, in that
@@ -1326,11 +1327,26 @@ func shellRCPaths() ([]string, error) {
 		return nil, fmt.Errorf("aes: %w", err)
 	}
 	shell := loginShell()
+	// Both supported shells are linked, login shell first — not only
+	// the login shell. The catalog installs zsh (and bash) as part of
+	// the environment, so a user whose account shell is bash and who
+	// opens zsh after setup — the exact "terminal + zoxide" shape the
+	// one command promises — must find the AES environment there too.
+	// Linking only the login shell left that zsh nearly empty after a
+	// successful setup (retest round 4, measured: aes/zoxide/starship/
+	// atuin all missing in interactive zsh). The files are created if
+	// absent, with the same backup + delimited-block protection as
+	// the login shell's; a shell the user never opens costs two small
+	// files, and if they install/open it later the environment is
+	// already wired. Order matters to callers: paths[0] is the login
+	// shell's interactive rc, paths[1] its login rc.
+	zshRCs := []string{filepath.Join(home, ".zshrc"), filepath.Join(home, ".zprofile")}
+	bashRCs := []string{filepath.Join(home, ".bashrc"), bashLoginRC(home)}
 	switch {
 	case strings.HasSuffix(shell, "zsh"):
-		return []string{filepath.Join(home, ".zshrc"), filepath.Join(home, ".zprofile")}, nil
+		return append(zshRCs, bashRCs...), nil
 	case strings.HasSuffix(shell, "bash"):
-		return []string{filepath.Join(home, ".bashrc"), bashLoginRC(home)}, nil
+		return append(bashRCs, zshRCs...), nil
 	default:
 		// Refusing beats guessing: appending to the wrong rc breaks a shell
 		// the user did not ask us to touch.
