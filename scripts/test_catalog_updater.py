@@ -93,6 +93,78 @@ class PickAssetTest(unittest.TestCase):
                          "tool-linux-x64.tar.gz")
         self.assertIsNone(cu.pick_asset(rel, "darwin", "amd64"))
 
+    def test_bun_145_plain_build_wins_over_variants(self):
+        # The real oven-sh/bun bun-v1.4.5 asset list, in the order the
+        # release presents it. The 1.4.5 catalog bump pinned
+        # bun-linux-x64-android-baseline.zip (ELF interpreter
+        # /system/bin/linker64, exit 127 on Linux) and
+        # bun-darwin-x64-baseline.zip because release order puts the
+        # variant names ahead of the plain ones for the same arch
+        # token. Every platform/arch must resolve to the plain build.
+        rel = assets(
+            "bun-darwin-aarch64-profile.zip", "bun-darwin-aarch64.zip",
+            "bun-darwin-x64-baseline-profile.zip",
+            "bun-darwin-x64-baseline.zip", "bun-darwin-x64-profile.zip",
+            "bun-darwin-x64.zip",
+            "bun-freebsd-aarch64-profile.zip", "bun-freebsd-aarch64.zip",
+            "bun-freebsd-x64-baseline-profile.zip",
+            "bun-freebsd-x64-baseline.zip", "bun-freebsd-x64-profile.zip",
+            "bun-freebsd-x64.zip",
+            "bun-linux-aarch64-android-profile.zip",
+            "bun-linux-aarch64-android.zip",
+            "bun-linux-aarch64-musl-profile.zip",
+            "bun-linux-aarch64-musl.zip", "bun-linux-aarch64-profile.zip",
+            "bun-linux-aarch64.zip",
+            "bun-linux-x64-android-baseline-profile.zip",
+            "bun-linux-x64-android-baseline.zip",
+            "bun-linux-x64-android-profile.zip", "bun-linux-x64-android.zip",
+            "bun-linux-x64-baseline-profile.zip",
+            "bun-linux-x64-baseline.zip", "bun-linux-x64-musl-baseline-profile.zip",
+            "bun-linux-x64-musl-baseline.zip",
+            "bun-linux-x64-musl-profile.zip", "bun-linux-x64-musl.zip",
+            "bun-linux-x64-profile.zip", "bun-linux-x64.zip",
+            "bun-windows-aarch64-profile.zip", "bun-windows-aarch64.zip",
+            "bun-windows-x64-baseline-profile.zip",
+            "bun-windows-x64-baseline.zip", "bun-windows-x64-profile.zip",
+            "bun-windows-x64.zip", "SHASUMS256.txt",
+        )
+        self.assertEqual(cu.pick_asset(rel, "linux", "amd64"),
+                         "bun-linux-x64.zip")
+        self.assertEqual(cu.pick_asset(rel, "linux", "arm64"),
+                         "bun-linux-aarch64.zip")
+        self.assertEqual(cu.pick_asset(rel, "darwin", "amd64"),
+                         "bun-darwin-x64.zip")
+        self.assertEqual(cu.pick_asset(rel, "darwin", "arm64"),
+                         "bun-darwin-aarch64.zip")
+        # Android assets are excluded outright, not just ranked last:
+        # no candidate the member check walks may be one.
+        for platform, arch in (("linux", "amd64"), ("linux", "arm64"),
+                               ("darwin", "amd64"), ("darwin", "arm64")):
+            for name in cu.pick_asset_candidates(rel, platform, arch):
+                self.assertNotIn("android", name)
+                self.assertNotIn("freebsd", name)
+
+    def test_android_only_release_resolves_to_nothing(self):
+        # A release whose only linux-x64 asset is the Android build
+        # must skip the bump, never pin a binary that cannot start.
+        rel = assets("bun-linux-x64-android.zip",
+                     "bun-linux-x64-android-baseline.zip")
+        self.assertIsNone(cu.pick_asset(rel, "linux", "amd64"))
+
+    def test_variant_only_release_still_resolves(self):
+        # musl/baseline rank behind plain, they are not excluded: an
+        # upstream that ships only the variant (zoxide/btop ship only
+        # musl) must keep resolving, including when `musl` is part of
+        # the arch token itself.
+        rel = assets("zoxide-0.11.0-x86_64-unknown-linux-musl.tar.gz",
+                     "zoxide-0.11.0-aarch64-unknown-linux-musl.tar.gz")
+        self.assertEqual(cu.pick_asset(rel, "linux", "amd64"),
+                         "zoxide-0.11.0-x86_64-unknown-linux-musl.tar.gz")
+        rel = assets("tool-linux-x64-musl.zip", "tool-linux-x64-baseline.zip")
+        self.assertIn(cu.pick_asset(rel, "linux", "amd64"),
+                      ("tool-linux-x64-musl.zip",
+                       "tool-linux-x64-baseline.zip"))
+
 
 class GithubReleaseUpdateTest(unittest.TestCase):
     def setUp(self):

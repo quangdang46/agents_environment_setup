@@ -153,14 +153,41 @@ def release_for(repo, tag):
     return _release_cache[key]
 
 
+# Variant words that mark a non-plain build of the same platform/arch:
+# bun publishes bun-linux-x64.zip beside -baseline (no-AVX2), -musl,
+# -profile (profiling symbols) and combinations thereof. None is the
+# build a general catalog should pin when the plain one exists, but
+# each is still installable, so they rank BEHIND the plain asset
+# instead of being excluded — a tool that only ships a musl asset
+# (zoxide, btop) must keep resolving. A variant word that is part of
+# the matched arch token itself (x86_64-unknown-linux-musl) does not
+# count: that token is the plain spelling for those upstreams.
+VARIANT_TOKENS = ("baseline", "profile", "debug", "musl")
+
+
+def _variant_penalty(low_name, token):
+    rest = low_name.replace(token, "", 1)
+    words = re.split(r"[^a-z0-9]+", rest)
+    return sum(1 for w in words if w in VARIANT_TOKENS)
+
+
 def pick_asset_candidates(assets, platform, arch):
     """Every asset name matching the arch tokens, best first.
 
-    Order is the historical pick_asset order — archives before bare
-    executables, arch tokens in ARCH_TOKENS order, release order
-    within a token — so candidates[0] is what pick_asset always
-    returned. The full list exists because a token match is not proof
-    of payload: atuin publishes atuin-server-x86_64-unknown-linux-gnu
+    Order is archives before bare executables, arch tokens in
+    ARCH_TOKENS order, then plain builds before variant builds
+    (VARIANT_TOKENS), then names where the arch token ends the stem
+    (`bun-linux-x64.zip`) before names carrying extra suffix words,
+    then release order. The variant ranking is the bun 1.4.5 lesson:
+    release order put bun-linux-x64-android-baseline.zip ahead of
+    bun-linux-x64.zip for the same `linux-x64` token, the archive
+    really contained a `bun`, and the pin installed an Android
+    binary (interpreter /system/bin/linker64, exit 127) on Linux.
+    Android/freebsd assets are excluded outright by _wrong_platform;
+    baseline/musl/profile/debug merely rank last among equals.
+
+    The full list exists because a token match is not proof of
+    payload: atuin publishes atuin-server-x86_64-unknown-linux-gnu
     beside atuin-x86_64-unknown-linux-gnu, both match the linux/amd64
     token, and release order put the server first. The archive-member
     check below walks this list until an asset actually contains the
@@ -176,15 +203,28 @@ def pick_asset_candidates(assets, platform, arch):
             if n not in archives
             and not n.lower().endswith(NON_ASSET_SUFFIX)
             and "checksum" not in n.lower()]
-    out = []
-    for candidates in (archives, bare):
-        for token in ARCH_TOKENS[(platform, arch)]:
-            for name in candidates:
-                low = name.lower()
-                if token in low and not _wrong_platform(low, platform) \
-                        and name not in out:
-                    out.append(name)
-    return out
+    scored = []
+    seen = set()
+    for cls, candidates in enumerate((archives, bare)):
+        for seq, name in enumerate(candidates):
+            low = name.lower()
+            if _wrong_platform(low, platform):
+                continue
+            for token_idx, token in enumerate(ARCH_TOKENS[(platform, arch)]):
+                if token not in low:
+                    continue
+                if name in seen:
+                    break
+                seen.add(name)
+                after = low.split(token, 1)[1]
+                plain_stem = after == "" or after.startswith(
+                    tuple(s for s in ARCH_SUFFIX))
+                scored.append((cls, token_idx,
+                               _variant_penalty(low, token),
+                               0 if plain_stem else 1, seq, name))
+                break
+    scored.sort(key=lambda s: s[:5])
+    return [s[5] for s in scored]
 
 
 def pick_asset(assets, platform, arch):
@@ -192,10 +232,22 @@ def pick_asset(assets, platform, arch):
     return candidates[0] if candidates else None
 
 
+# Operating systems that are neither linux nor darwin. An asset naming
+# one is never the payload for either catalog platform, however well
+# its arch token matches: bun-linux-x64-android.zip matches the
+# linux/amd64 token `linux-x64` and installs a binary linked against
+# Android's /system/bin/linker64. Excluded, not merely deprioritised —
+# there is no machine this catalog targets where it runs.
+_FOREIGN_OS = ("windows", "android", "freebsd", "openbsd", "netbsd",
+               "illumos", "solaris")
+
+
 def _wrong_platform(name, platform):
+    if any(os_name in name for os_name in _FOREIGN_OS):
+        return True
     if platform == "darwin":
-        return "linux" in name or "windows" in name
-    return "darwin" in name or "apple" in name or "windows" in name
+        return "linux" in name
+    return "darwin" in name or "apple" in name
 
 
 def asset_digest(assets, name):

@@ -296,10 +296,20 @@ jobs:
           if [ "$FULL" = "true" ]; then
             echo "full audit: every coordinate, every npm pin, every archive"
             python3 scripts/audit_catalog.py --engines --members
+            # The full audit does not exec-probe the whole catalog
+            # (running ~50 upstream binaries per push is a bigger
+            # blast radius than the gate needs), but tools this
+            # change touched still get probed: member presence did
+            # not catch the bun android pin, executing the binary
+            # would have. Scoped runs below probe the same way.
+            if [ -n "$TOOLS" ]; then
+              echo "exec-probe changed tools: $TOOLS"
+              python3 scripts/audit_catalog.py --only "$TOOLS" --probe
+            fi
           elif [ "$NODE_CHANGED" = "true" ]; then
             echo "node floor moved: scoped coordinates, engines over all npm pins"
-            python3 scripts/audit_catalog.py --only "$TOOLS" --engines-all
+            python3 scripts/audit_catalog.py --only "$TOOLS" --engines-all --probe
           else
             echo "scoped audit for: $TOOLS"
-            python3 scripts/audit_catalog.py --only "$TOOLS" --engines
+            python3 scripts/audit_catalog.py --only "$TOOLS" --engines --probe
           fi
