@@ -336,7 +336,10 @@ func TestDoctorEnvNotLinkedIsError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{".bashrc", ".profile", ".bash_profile", ".bash_login"} {
+	// Both shells' files: setup links bash and zsh startup files
+	// regardless of the account shell, so stripping only bash's
+	// leaves a partially linked machine (a warning, correctly).
+	for _, name := range []string{".bashrc", ".profile", ".bash_profile", ".bash_login", ".zshrc", ".zprofile"} {
 		p := filepath.Join(home, name)
 		data, rerr := os.ReadFile(p)
 		if rerr != nil {
