@@ -33,6 +33,8 @@ Usage:
     python3 scripts/audit_catalog.py --only wrangler --engines-all
                                                 # engines over every npm pin
     python3 scripts/audit_catalog.py --members  # full audit + archives
+    python3 scripts/audit_catalog.py --only bun --probe
+                                                # + exec-probe linux/amd64
 
 The scoped forms exist for the CI gate: a catalog PR proves the tools it
 touched, at the pins it declares, without paying for the whole catalog —
@@ -50,6 +52,19 @@ regular file with the expected binary's name (the manifest `binary:`
 map, else the tool name); bare-executable assets are noted and
 skipped. Full audits do the same with --members.
 
+--probe goes one step further for linux/amd64 coordinates when the
+audit itself runs on linux/amd64 (the CI runner): the expected
+binary is extracted and executed once (`--version`, scratch HOME,
+10s timeout). Member presence is still not proof the binary can
+start — the bun 1.4.5 bump pinned bun-linux-x64-android-baseline.zip,
+whose archive contains a perfectly good `bun` linked against
+Android's /system/bin/linker64; digest and member checks passed and
+every install exited 127. The probe fails ONLY on evidence the
+binary cannot execute here (exec format/interpreter error, exit
+127): a tool whose --version exits nonzero, prints nothing, or
+hangs still started, and judging its version spelling is the
+manifest probe's job, not the gate's.
+
 Requires `gh` on PATH and authenticated (or GH_TOKEN/GITHUB_TOKEN set).
 Exits 1 when any coordinate is wrong, 2 when the audit could not measure
 (API failure, unreadable node floor), so it is usable as a gate and not
@@ -57,13 +72,18 @@ only as a thing to read. Both nonzero exits must block a merge: exit 2
 means nothing was proven.
 """
 
+import io
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
 import sys
+import tarfile
+import tempfile
 import urllib.error
+import zipfile
 
 # The engines arithmetic lives in catalog_updater.py, where the bump
 # guard uses it. Importing it here keeps one computation of "the lowest
@@ -354,7 +374,7 @@ def expected_binary(tool_id, os_name, arch):
     return _binary_cache[tool_id][os_name][arch]
 
 
-def member_check(rows, cache):
+def member_check(rows, cache, bytes_cache=None):
     """Archive-member verdicts for coordinates present upstream.
 
     rows are coordinates whose asset exists at the pinned tag. Each
@@ -381,6 +401,10 @@ def member_check(rows, cache):
             except Exception as e:  # noqa: BLE001 - any fetch failure is unmeasured
                 raise AuditApiError(
                     f"downloading {asset} from {repo}@{tag} failed: {e}") from e
+            if bytes_cache is not None:
+                # Shared with probe_check so a scoped gate downloads
+                # each asset once, however many checks open it.
+                bytes_cache[key] = data
             try:
                 seen[key] = _updater.archive_contains_binary(data, want)
             except _updater.ArchiveUnreadable as e:
@@ -396,6 +420,116 @@ def member_check(rows, cache):
                             "archive contains no regular file named "
                             f"{want!r}"))
     return missing, bare, checked
+
+
+def extract_binary(data, want):
+    """The expected binary's bytes out of an asset, or None.
+
+    None means the archive holds no regular file named `want` (the
+    member check already reports that); a bare-executable asset IS
+    the binary, so its bytes come back as-is.
+    """
+    kind = _updater.sniff_asset_kind(data[:32])
+    if kind == "bare":
+        return data
+    try:
+        if kind == "zip":
+            zf = zipfile.ZipFile(io.BytesIO(data))
+            for info in zf.infolist():
+                if not info.is_dir() and \
+                        info.filename.rsplit("/", 1)[-1] == want:
+                    return zf.read(info)
+            return None
+        if kind in ("xz", "gz"):
+            mode = "r:xz" if kind == "xz" else "r:gz"
+            tf = tarfile.open(fileobj=io.BytesIO(data), mode=mode)
+            for member in tf.getmembers():
+                if member.isfile() and \
+                        member.name.rsplit("/", 1)[-1] == want:
+                    fh = tf.extractfile(member)
+                    return fh.read() if fh else None
+            return None
+    except Exception:  # noqa: BLE001 - unreadable is the member check's finding
+        return None
+    return None
+
+
+def probe_binary(data, want):
+    """(ok, detail): can this binary start on this machine at all?
+
+    Runs `<binary> --version` once in a scratch HOME with a 10s
+    budget. Only exec-level failure counts against the coordinate —
+    OSError from execve (missing interpreter such as Android's
+    /system/bin/linker64, wrong-arch ENOEXEC) or exit 127 (the
+    dynamic loader refusing). Any other exit code, and even a
+    timeout, proves the binary started; whether --version is the
+    right spelling is the manifest's verify probe, already proven
+    by Layer 1/2, and re-judging it here would fail tools like
+    srps/gofmt whose version output is presence-only by design.
+    """
+    blob = extract_binary(data, want)
+    if blob is None:
+        return True, "no binary member to probe (member check reports it)"
+    with tempfile.TemporaryDirectory(prefix="aes-probe-") as tmp:
+        path = os.path.join(tmp, want)
+        with open(path, "wb") as fh:
+            fh.write(blob)
+        os.chmod(path, 0o755)
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+               "HOME": tmp}
+        try:
+            proc = subprocess.run(
+                [path, "--version"], cwd=tmp, env=env,
+                stdin=subprocess.DEVNULL, capture_output=True,
+                text=True, timeout=10)
+        except OSError as e:
+            return False, f"binary cannot execute here: {e}"
+        except subprocess.TimeoutExpired:
+            return True, "started (still running at 10s; killed)"
+        if proc.returncode == 127:
+            tail = (proc.stderr or proc.stdout or "").strip().splitlines()
+            return False, ("binary exited 127"
+                           + (f": {tail[-1]}" if tail else ""))
+        return True, f"started (exit {proc.returncode})"
+
+
+def probe_check(rows, cache, bytes_cache=None):
+    """Exec-probe verdicts for linux/amd64 rows. (bad, checked, skipped)
+
+    Only linux/amd64 coordinates, and only when this audit runs on
+    linux/amd64 — the CI catalog-gate runner. Elsewhere every row is
+    skipped and counted, never silently passed: the caller prints
+    the skip so a green gate on the wrong host does not read as
+    proof. A download failure raises AuditApiError, same contract
+    as member_check.
+    """
+    rows = [r for r in rows if r[1] == "linux" and r[2] == "amd64"]
+    if platform.system() != "Linux" or \
+            platform.machine() not in ("x86_64", "AMD64"):
+        return [], 0, len(rows)
+    bad, checked = [], 0
+    seen = {}
+    for row in rows:
+        tool, os_name, arch, repo, tag, asset, _declared = row
+        want = expected_binary(tool, os_name, arch)
+        key = (repo, tag, asset, want)
+        if key not in seen:
+            data = (bytes_cache or {}).get(key)
+            if data is None:
+                url = release_download_urls(repo, tag, cache).get(asset) or \
+                    f"https://github.com/{repo}/releases/download/{tag}/{asset}"
+                try:
+                    data = _updater.fetch_asset_bytes(url)
+                except Exception as e:  # noqa: BLE001
+                    raise AuditApiError(
+                        f"downloading {asset} from {repo}@{tag} failed: {e}"
+                    ) from e
+            seen[key] = probe_binary(data, want)
+        ok, detail = seen[key]
+        checked += 1
+        if not ok:
+            bad.append((row, want, detail))
+    return bad, checked, 0
 
 
 def parse_only(argv):
@@ -418,6 +552,7 @@ def main():
     rows = list(coordinates(only))
     pins = list(npm_pins(None if engines_all else only)) if check_engines else []
     loose = unpinned(only)
+    check_probe = "--probe" in sys.argv
 
     if only and not any_tool_matched(only):
         # A gate scoped to tools that do not exist proves nothing and
@@ -472,9 +607,11 @@ def main():
     check_members = only is not None or "--members" in sys.argv
     members_bad = 0
     members_checked = 0
+    bytes_cache = {}
     if check_members and present:
         try:
-            missing, bare, members_checked = member_check(present, cache)
+            missing, bare, members_checked = member_check(
+                present, cache, bytes_cache)
         except AuditApiError as e:
             print(f"API-ERROR     {e}", file=sys.stderr)
             print("audit aborted: archive contents were not measured; "
@@ -520,14 +657,41 @@ def main():
             for tool_id, os_name, pkg, _ in npm_loose:
                 print(f"               {tool_id} {os_name} {pkg}")
 
+    # Exec probe (--probe): member presence proved the archive holds
+    # a file with the right name; the bun android pin proved that is
+    # not the same as a binary that can start. linux/amd64 rows
+    # only, on a linux/amd64 host only; skips are printed, not hidden.
+    probe_bad = 0
+    probe_checked = 0
+    probe_skipped = 0
+    if check_probe and present:
+        try:
+            unusable, probe_checked, probe_skipped = probe_check(
+                present, cache, bytes_cache)
+        except AuditApiError as e:
+            print(f"API-ERROR     {e}", file=sys.stderr)
+            print("audit aborted: binary probes were not measured; "
+                  "fix the API failure and re-run", file=sys.stderr)
+            return 2
+        for (tool, os_name, arch, repo, tag, asset, _d), want, detail in unusable:
+            probe_bad += 1
+            if not quiet:
+                print(f"BINARY-UNUSABLE {tool:31s} {os_name}/{arch}  {asset}")
+                print(f"               {want}: {detail}")
+
     print(f"coordinates: {len(rows)}  mismatches: {bad}  unpinned: {len(loose)}")
     if check_members:
         print(f"archive members: checked {members_checked}  "
               f"missing binary: {members_bad}")
+    if check_probe:
+        print(f"binary probes: checked {probe_checked}  "
+              f"unusable: {probe_bad}  skipped (host not linux/amd64): "
+              f"{probe_skipped}")
     if check_engines:
         print(f"npm pins: {len(pins)}  engines violations: {engines_bad}  "
               f"unpinned: {len(npm_loose)}")
-    return 1 if (bad or members_bad or engines_bad or npm_loose) else 0
+    return 1 if (bad or members_bad or probe_bad or engines_bad
+                 or npm_loose) else 0
 
 
 if __name__ == "__main__":

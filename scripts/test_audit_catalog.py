@@ -254,5 +254,48 @@ class MemberCheckTest(FixtureCatalog):
             audit.member_check(self._rows({"atuin"}), {})
 
 
+class ProbeBinaryTest(unittest.TestCase):
+    """The check the bun android pin needed: member present, unusable.
+
+    bun-linux-x64-android-baseline.zip contains a `bun` whose ELF
+    interpreter is /system/bin/linker64. Digest and member checks
+    passed; execve fails ENOENT and every install exited 127. The
+    probe must fail exactly that shape and nothing else — a binary
+    that starts and exits nonzero for --version is runnable, and
+    presence-only tools (srps, gofmt) must not false-fail the gate.
+    """
+
+    def test_missing_interpreter_is_unusable(self):
+        data = tar_gz({"bun-linux-x64/bun":
+                       b"#!/system/bin/linker64\necho hi\n"})
+        ok, detail = audit.probe_binary(data, "bun")
+        self.assertFalse(ok)
+        self.assertIn("cannot execute", detail)
+
+    def test_exit_127_is_unusable(self):
+        data = tar_gz({"tool/tool": b"#!/bin/sh\nexit 127\n"})
+        ok, detail = audit.probe_binary(data, "tool")
+        self.assertFalse(ok)
+        self.assertIn("127", detail)
+
+    def test_started_binary_passes_whatever_its_exit_code(self):
+        for code in (0, 1, 2):
+            data = tar_gz({"tool/tool":
+                           ("#!/bin/sh\necho 1.2.3\nexit %d\n" % code).encode()})
+            ok, _detail = audit.probe_binary(data, "tool")
+            self.assertTrue(ok, code)
+
+    def test_bare_executable_is_probed_as_is(self):
+        ok, _detail = audit.probe_binary(b"#!/bin/sh\necho ok\n", "tool")
+        self.assertTrue(ok)
+
+    def test_missing_member_is_not_a_probe_failure(self):
+        # The member check owns that finding; the probe must not
+        # double-report it as an exec failure.
+        data = tar_gz({"other/other": b"x"})
+        ok, _detail = audit.probe_binary(data, "tool")
+        self.assertTrue(ok)
+
+
 if __name__ == "__main__":
     unittest.main()
