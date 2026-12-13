@@ -2310,12 +2310,21 @@ func (p *PackageInstaller) RunAptPreamble(ctx context.Context, works []AptWork, 
 // cannot re-invoke a privilege path and does not conflict with the no-retry
 // rule on apt-get itself. Verification stays outside the boundary: the
 // caller checks the keyring digest after this returns.
+// keyringFetchTimeout bounds one keyring fetch attempt. A keyring is a
+// few kilobytes; 30s is generous for any working connection and short
+// enough that a stall costs one retry slot, not the run. Without it the
+// fetch rode http.DefaultClient, which has no timeout at all, and a
+// stalled tailscale keyring fetch failed the whole v0.3.0 public-path
+// acceptance run (issue #82) where a retry would have resumed cleanly.
+const keyringFetchTimeout = 30 * time.Second
+
 func (p *PackageInstaller) downloadKeyring(ctx context.Context, url string, dest *os.File) error {
 	client := p.HTTPClient
 	if client == nil {
 		client = http.DefaultClient
 	}
-	return doDownloadWithRetry(ctx, client, url, dest, nil)
+	r := retrier{delays: retrySchedule, sleep: sleepContext, attemptTimeout: keyringFetchTimeout}
+	return r.download(ctx, client, url, dest, p.out())
 }
 
 // verifyFile checks the sha256 of path against want, which must be lowercase hex.

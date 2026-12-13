@@ -342,3 +342,46 @@ func TestClassifyStatusCodes(t *testing.T) {
 		}
 	}
 }
+
+// A stalled attempt (server accepts, then never answers) must hit the
+// per-attempt deadline and retry, not hang on a client with no timeout
+// of its own — the tailscale keyring stall of issue #82. The parent
+// context stays alive throughout: only the attempt's deadline fires.
+func TestDownloadStalledAttemptTimesOutAndRetries(t *testing.T) {
+	t.Parallel()
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		hits++
+		if hits == 1 {
+			<-req.Context().Done() // stall until the attempt deadline cancels us
+			return
+		}
+		_, _ = w.Write([]byte("keyring-bytes"))
+	}))
+	defer srv.Close()
+
+	r, _ := testRetrier()
+	r.attemptTimeout = 100 * time.Millisecond
+	f, err := createTempFile(t, t.TempDir()+"/keyring.gpg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := r.download(context.Background(), srv.Client(), srv.URL+"/gpg", f, nil); err != nil {
+		t.Fatalf("download after a stalled attempt: %v", err)
+	}
+	if hits != 2 {
+		t.Errorf("server hit %d times, want 2 (stall, then retry)", hits)
+	}
+	// download leaves the offset at EOF; rewind before reading back.
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "keyring-bytes" {
+		t.Errorf("downloaded %q, want the retry's body", got)
+	}
+}

@@ -28,6 +28,10 @@ One command: installs `aes`, runs the full setup, links your shell
 environment, and verifies the result. Open a new terminal when it finishes.
 For CI, use `--non-interactive` instead of `--yes`.
 
+**Prerequisite:** the one-liner needs `curl` (or `wget`) plus `tar` already
+on the machine — on a bare Debian/Ubuntu, `sudo apt-get install -y curl tar`
+first. Everything else is installed by the command itself.
+
 </div>
 
 ---
@@ -206,6 +210,10 @@ and prints the next steps, exactly as it always has. All tool-installation
 logic lives in the Go binary either way.
 
 ### 1. One command (recommended)
+
+Prerequisite: `curl` (or `wget`) and `tar` — the bootstrap downloads with
+the first and unpacks with the second, and says so plainly if either is
+missing. On a bare Debian/Ubuntu: `sudo apt-get install -y curl tar`.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/quangdang46/agents_environment_setup/main/install.sh | sh -s -- --yes
