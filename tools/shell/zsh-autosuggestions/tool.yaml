@@ -1,11 +1,13 @@
 # AES catalog. Shell plugin: pinned upstream tag tarball, measured
 # 2026-12-13 from the real download (tarball + entry sha256 below).
-# default/tested stay false until Layer 1 + Layer 2 pass on linux/amd64.
+# Layer 1 + Layer 2 proven on linux/amd64 2026-12-13 (sandbox proof).
 name: zsh-autosuggestions
 description: Fish-like autosuggestions for zsh
 category: shell
-default: false
-tested: false
+default: true
+tested: true
+tested_on:
+- linux/amd64
 tags:
   - shell
 dependencies:

@@ -158,6 +158,18 @@ var layer1Fixtures = []layer1Fixture{
 // a plugin wrapper, and the assertion would pass against something that is not
 // the binary.
 func presentOnThisMachine(tool *manifest.Tool) bool {
+	// A shell plugin has no binary; presence is its entry file under
+	// $AES_HOME/plugins/<tool>/. Without this, binaries() is empty and
+	// the check is vacuously true, so an absent plugin "fails" Layer 1
+	// on every machine that never installed it.
+	if tool.Verify != nil && tool.Verify.Plugin != nil {
+		home := DefaultAESHome()
+		if home == "" {
+			return false
+		}
+		_, err := os.Stat(filepath.Join(home, "plugins", tool.Name, tool.Verify.Plugin.Entry))
+		return err == nil
+	}
 	for _, bin := range binaries(tool) {
 		if _, err := LookPathFor(bin); err != nil {
 			return false

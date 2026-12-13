@@ -237,6 +237,11 @@ var layer1Tools = map[string]bool{
 	// manifest's `links:` symlink; on linux the release is a bare ELF. The
 	// fixture verifies whichever the machine has, and skips otherwise.
 	"hex": true,
+	// Shell plugins, proven Layer 1 + Layer 2 on linux/amd64 2026-12-13
+	// (sandbox proof: real install, verify ok, idempotent rerun, doctor
+	// drift, force reinstall, interactive zsh). Layer 1 for a plugin is
+	// entry presence + pinned digest, not a binary probe.
+	"zsh-autosuggestions": true, "zsh-syntax-highlighting": true,
 }
 
 // The other direction, and the one that actually caught a bug: every tool the
