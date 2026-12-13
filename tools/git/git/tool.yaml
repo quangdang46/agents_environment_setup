@@ -20,6 +20,19 @@ tested_on:
   - linux/amd64
 tags:
   - git
+# oh-my-zsh-style git shortcuts, declared as full commands (see
+# manifest.Tool.Aliases). None shadows a catalog or system binary.
+aliases:
+  gst: git status
+  gco: git checkout
+  gcb: git checkout -b
+  gaa: git add --all
+  gcm: git commit -m
+  gd: git diff
+  gb: git branch
+  gl: git pull
+  gp: git push
+  glog: git log --oneline --graph --decorate -20
 verify:
   command: git
   version:

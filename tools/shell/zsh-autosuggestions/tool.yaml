@@ -1,0 +1,33 @@
+# AES catalog. Shell plugin: pinned upstream tag tarball, measured
+# 2026-12-13 from the real download (tarball + entry sha256 below).
+# default/tested stay false until Layer 1 + Layer 2 pass on linux/amd64.
+name: zsh-autosuggestions
+description: Fish-like autosuggestions for zsh
+category: shell
+default: false
+tested: false
+tags:
+  - shell
+dependencies:
+  - zsh
+verify:
+  plugin:
+    entry: zsh-autosuggestions.zsh
+    entry_sha256: eec7ba8f7a71414ace0ea0fab0908d005b24cf65d83b169c0ff97815d3cfc51a
+install:
+  darwin:
+    strategy: shell-plugin
+    repository: zsh-users/zsh-autosuggestions
+    release_tag: v0.7.1
+    plugin_asset: v0.7.1.tar.gz
+    plugin_sha256: 0df7affff21cd87ed298e6a3970ed08a1dd66a6efa676454ee5b091ad503badf
+    entry: zsh-autosuggestions.zsh
+    entry_sha256: eec7ba8f7a71414ace0ea0fab0908d005b24cf65d83b169c0ff97815d3cfc51a
+  linux:
+    strategy: shell-plugin
+    repository: zsh-users/zsh-autosuggestions
+    release_tag: v0.7.1
+    plugin_asset: v0.7.1.tar.gz
+    plugin_sha256: 0df7affff21cd87ed298e6a3970ed08a1dd66a6efa676454ee5b091ad503badf
+    entry: zsh-autosuggestions.zsh
+    entry_sha256: eec7ba8f7a71414ace0ea0fab0908d005b24cf65d83b169c0ff97815d3cfc51a

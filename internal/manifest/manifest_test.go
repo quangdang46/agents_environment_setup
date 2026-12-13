@@ -877,7 +877,7 @@ func TestValidStrategiesIsSorted(t *testing.T) {
 	t.Parallel()
 
 	got := ValidStrategies()
-	want := []string{StrategyCargo, StrategyGithubRelease, StrategyGo, StrategyNPM, StrategyPackage, StrategyUV}
+	want := []string{StrategyCargo, StrategyGithubRelease, StrategyGo, StrategyNPM, StrategyPackage, StrategyShellPlugin, StrategyUV}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("ValidStrategies() = %v, want %v", got, want)
 	}
@@ -1331,6 +1331,10 @@ func TestLinksAreValidOnEveryStrategy(t *testing.T) {
 		"npm":   "    strategy: npm\n    npm_package: rg@1.0.0\n",
 		"cargo": "    strategy: cargo\n    cargo_name: rg@1.0.0\n",
 		"uv":    "    strategy: uv\n    uv_package: rg@1.0.0\n",
+		"shell-plugin": "    strategy: shell-plugin\n    repository: o/rg\n" +
+			"    release_tag: v1.0\n    plugin_asset: v1.0.tar.gz\n" +
+			"    plugin_sha256: " + strings.Repeat("a", 64) + "\n" +
+			"    entry: rg.zsh\n    entry_sha256: " + strings.Repeat("b", 64) + "\n",
 	}
 	for _, strategy := range ValidStrategies() {
 		body, ok := bodies[strategy]
@@ -1338,7 +1342,12 @@ func TestLinksAreValidOnEveryStrategy(t *testing.T) {
 			t.Fatalf("no target body for strategy %q; add one so the matrix stays complete", strategy)
 		}
 		t.Run(strategy, func(t *testing.T) {
-			doc := "name: rg\ndescription: fixture\nprovides: [rg]\n" +
+			head := "name: rg\ndescription: fixture\nprovides: [rg]\n"
+			if strategy == StrategyShellPlugin {
+				head = "name: rg\ndescription: fixture\nverify:\n  plugin:\n    entry: rg.zsh\n    entry_sha256: " +
+					strings.Repeat("b", 64) + "\n"
+			}
+			doc := head +
 				"install:\n  darwin:\n" + body + "    links:\n      rg: /opt/rg/bin/rg\n" +
 				"  linux:\n" + body
 			if _, err := Parse([]byte(doc)); err != nil {

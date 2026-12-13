@@ -181,6 +181,8 @@ func NewRegistryWithMode(binDir string, mode PrivilegeMode) *Registry {
 	r.Register(manifest.StrategyNPM, NewNPMInstaller(filepath.Dir(binDir)))
 	r.Register(manifest.StrategyCargo, NewCargoInstaller())
 	r.Register(manifest.StrategyUV, NewUVInstaller())
+	// binDir is $AES_HOME/bin; plugins live beside it under $AES_HOME.
+	r.Register(manifest.StrategyShellPlugin, NewShellPlugin(filepath.Dir(binDir)))
 	return r
 }
 

@@ -21,8 +21,11 @@ package verifier
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -1025,6 +1028,10 @@ func probeBinary(ctx context.Context, tgt Target, spec binarySpec, cands []strin
 func verifyInner(ctx context.Context, tgt Target, t *manifest.Tool) (Result, error) {
 	res := Result{Tool: t.Name, Status: StatusMissing}
 
+	if t.Verify != nil && t.Verify.Plugin != nil {
+		return verifyPlugin(tgt, t, res), nil
+	}
+
 	// A dry run promises to change nothing, and a probe is an ordinary
 	// command that may write cache/state directories into HOME on mere
 	// invocation (`vault version` creates ~/.cache/snowflake). Point
@@ -1236,4 +1243,61 @@ func lastLines(s string, n int) string {
 		kept = append([]string{lines[i]}, kept...)
 	}
 	return strings.Join(kept, "\n")
+}
+
+// verifyPlugin judges a shell plugin by presence + pinned entry digest.
+// It never sources the entry: executing the thing being verified would
+// make verify a code-execution path. A digest mismatch is StatusStale
+// (present, but not the pinned bytes), so setup reinstalls it.
+func verifyPlugin(tgt Target, t *manifest.Tool, res Result) Result {
+	pv := t.Verify.Plugin
+	home := tgt.home()
+	if home == "" {
+		res.Status = StatusUnknown
+		res.ProbeError = "cannot determine AES_HOME"
+		return res
+	}
+	path := filepath.Join(home, "plugins", t.Name, pv.Entry)
+	res.Path = path
+	info, err := os.Lstat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			res.Status = StatusMissing
+			return res
+		}
+		res.Status = StatusUnknown
+		res.ProbeError = err.Error()
+		return res
+	}
+	if !info.Mode().IsRegular() {
+		res.Status = StatusUnknown
+		res.ProbeError = "plugin entry is not a regular file"
+		return res
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		res.Status = StatusUnknown
+		res.ProbeError = err.Error()
+		return res
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		res.Status = StatusUnknown
+		res.ProbeError = err.Error()
+		return res
+	}
+	// Version is the pinned release tag, read from the install target
+	// for this host when known, else any target (they pin the same tag).
+	for _, tgt2 := range t.Install {
+		res.Version = tgt2.ReleaseTag
+		break
+	}
+	if hex.EncodeToString(h.Sum(nil)) != pv.EntrySHA256 {
+		res.Status = StatusStale
+		res.ProbeError = "plugin entry sha256 does not match the pinned digest"
+		return res
+	}
+	res.Status = StatusOK
+	return res
 }

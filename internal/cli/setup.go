@@ -1466,9 +1466,10 @@ func writeEnv(app *App, rc *runContext, results []toolResult) (string, error) {
 		// catalog owns the declaration; envgen owns the rendering; this line
 		// is the only place the two meet.
 		envTools = append(envTools, envgen.Tool{
-			Name:     r.Name,
-			Strategy: strategyFor(rc, tool),
-			Aliases:  tool.Aliases,
+			Name:        r.Name,
+			Strategy:    strategyFor(rc, tool),
+			Aliases:     tool.Aliases,
+			PluginEntry: pluginEntryFor(rc, tool),
 		})
 	}
 	path := filepath.Join(app.Home, "env.sh")

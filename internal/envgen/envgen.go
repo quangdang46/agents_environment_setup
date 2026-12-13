@@ -74,6 +74,10 @@ type Tool struct {
 	// Optional, and empty for most tools. An empty map contributes nothing,
 	// which is what a tool that declares no shortcut must do.
 	Aliases map[string]string
+	// PluginEntry is the bare .zsh filename a shell-plugin tool's
+	// entry lives under $AES_HOME/plugins/<name>/. Empty for every
+	// non-plugin tool.
+	PluginEntry string
 }
 
 // AliasesHeader is the ownership marker for the generated aliases file.
@@ -235,7 +239,7 @@ func Generate(tools []Tool, home string) ([]byte, error) {
 	q := shellQuote(aliasesPath)
 	b.WriteString("[ -f " + q + " ] && . " + q + "\n")
 
-	writeShellIntegration(&b, tools)
+	writeShellIntegration(&b, tools, home)
 	return b.Bytes(), nil
 }
 
@@ -292,7 +296,7 @@ var shellIntegrations = []shellIntegration{
 // The block is POSIX-shaped (case/if/command -v) so a dash login
 // shell reading .profile parses it and simply matches neither shell
 // branch.
-func writeShellIntegration(b *bytes.Buffer, tools []Tool) {
+func writeShellIntegration(b *bytes.Buffer, tools []Tool, home string) {
 	installed := make(map[string]bool, len(tools))
 	for _, t := range tools {
 		installed[t.Name] = true
@@ -303,12 +307,39 @@ func writeShellIntegration(b *bytes.Buffer, tools []Tool) {
 			active = append(active, si)
 		}
 	}
-	if len(active) == 0 {
+	// Shell plugins: zsh-only, sourced guarded by [ -f entry ].
+	// Order is load-bearing: autosuggestions before
+	// syntax-highlighting, and syntax-highlighting absolutely last
+	// (upstream: it must wrap every ZLE widget defined before it),
+	// after atuin. Unknown plugins sort by name between the two.
+	var plugins []Tool
+	for _, t := range tools {
+		if t.Strategy == manifest.StrategyShellPlugin && t.PluginEntry != "" {
+			plugins = append(plugins, t)
+		}
+	}
+	sort.Slice(plugins, func(i, j int) bool {
+		rank := func(name string) int {
+			switch name {
+			case "zsh-autosuggestions":
+				return 0
+			case "zsh-syntax-highlighting":
+				return 2
+			default:
+				return 1
+			}
+		}
+		if rank(plugins[i].Name) != rank(plugins[j].Name) {
+			return rank(plugins[i].Name) < rank(plugins[j].Name)
+		}
+		return plugins[i].Name < plugins[j].Name
+	})
+	if len(active) == 0 && len(plugins) == 0 {
 		return
 	}
 
 	b.WriteString("\n# Shell integration for installed tools (zoxide, starship, fzf,\n")
-	b.WriteString("# direnv, atuin): the init scripts that turn binaries on PATH\n")
+	b.WriteString("# direnv, atuin, zsh plugins): the init scripts that turn binaries on PATH\n")
 	b.WriteString("# into a working prompt, `z`, and history search. Interactive\n")
 	b.WriteString("# shells only, each tool guarded so a missing binary leaves\n")
 	b.WriteString("# the shell working, and wired once no matter how often this\n")
@@ -321,6 +352,11 @@ func writeShellIntegration(b *bytes.Buffer, tools []Tool) {
 	b.WriteString("    if [ -n \"${ZSH_VERSION:-}\" ]; then\n")
 	for _, si := range active {
 		fmt.Fprintf(b, "      if command -v %s >/dev/null 2>&1; then %s; fi\n", si.tool, si.zsh)
+	}
+	for _, pl := range plugins {
+		entry := filepath.Join(home, "plugins", pl.Name, pl.PluginEntry)
+		q := shellQuote(entry)
+		fmt.Fprintf(b, "      [ -f %s ] && . %s\n", q, q)
 	}
 	b.WriteString("    elif [ -n \"${BASH_VERSION:-}\" ]; then\n")
 	for _, si := range active {

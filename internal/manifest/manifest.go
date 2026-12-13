@@ -44,6 +44,10 @@ const (
 	// ~/.local/bin. It sits alongside the other language ecosystems rather
 	// than under a package manager, because uv brings its own resolver.
 	StrategyUV = "uv"
+	// StrategyShellPlugin installs a pinned zsh plugin tarball into
+	// $AES_HOME/plugins/<tool>/ and sources its entry file from env.sh.
+	// It provides no binary; verify is by pinned entry-file digest.
+	StrategyShellPlugin = "shell-plugin"
 )
 
 // Package managers accepted by the package strategy. Anything else is an
@@ -327,6 +331,15 @@ type Target struct {
 	// the same supply-chain risk as an unpinned GitHub release, and
 	// defaulting to latest at run time would make a manifest mean two
 	// different things on two different days.
+	// Shell-plugin coordinates: one arch-independent source tarball.
+	// PluginAsset is the tag tarball filename (<release_tag>.tar.gz),
+	// PluginSHA256 pins its bytes, Entry is the bare .zsh filename
+	// env.sh sources, EntrySHA256 pins that file after extraction.
+	PluginAsset  string `yaml:"plugin_asset,omitempty"`
+	PluginSHA256 string `yaml:"plugin_sha256,omitempty"`
+	Entry        string `yaml:"entry,omitempty"`
+	EntrySHA256  string `yaml:"entry_sha256,omitempty"`
+
 	GoPackage  string `yaml:"go_package,omitempty"`
 	NPMPackage string `yaml:"npm_package,omitempty"`
 	CargoName  string `yaml:"cargo_name,omitempty"`
@@ -352,6 +365,16 @@ type AptSource struct {
 type Verify struct {
 	Command string        `yaml:"command,omitempty"`
 	Version *VersionCheck `yaml:"version,omitempty"`
+	// Plugin is the shell-plugin form: presence is the entry file under
+	// $AES_HOME/plugins/<tool>/, integrity is its pinned sha256. The
+	// verifier never sources it. Mutually exclusive with Command/Version.
+	Plugin *PluginVerify `yaml:"plugin,omitempty"`
+}
+
+// PluginVerify pins a shell plugin's entry file by digest.
+type PluginVerify struct {
+	Entry       string `yaml:"entry"`
+	EntrySHA256 string `yaml:"entry_sha256"`
 }
 
 // VersionCheck names a command whose output is parsed for a version string,
@@ -461,27 +484,31 @@ type strategySpec struct {
 var strategySpecs = map[string]strategySpec{
 	StrategyGithubRelease: {
 		required: []string{"repository", "asset", "sha256"},
-		rejected: []string{"manager", "package", "go_package", "npm_package", "cargo_name", "uv_package"},
+		rejected: []string{"manager", "package", "go_package", "npm_package", "cargo_name", "uv_package", "plugin_asset", "plugin_sha256", "entry", "entry_sha256"},
 	},
 	StrategyPackage: {
 		required: []string{"manager", "package"},
-		rejected: []string{"release_tag", "repository", "asset", "sha256", "binary", "go_package", "npm_package", "cargo_name", "uv_package"},
+		rejected: []string{"release_tag", "repository", "asset", "sha256", "binary", "go_package", "npm_package", "cargo_name", "uv_package", "plugin_asset", "plugin_sha256", "entry", "entry_sha256"},
 	},
 	StrategyGo: {
 		required: []string{"go_package"},
-		rejected: []string{"release_tag", "manager", "package", "repository", "asset", "sha256", "binary", "npm_package", "cargo_name", "uv_package"},
+		rejected: []string{"release_tag", "manager", "package", "repository", "asset", "sha256", "binary", "npm_package", "cargo_name", "uv_package", "plugin_asset", "plugin_sha256", "entry", "entry_sha256"},
 	},
 	StrategyNPM: {
 		required: []string{"npm_package"},
-		rejected: []string{"release_tag", "manager", "package", "repository", "asset", "sha256", "binary", "go_package", "cargo_name", "uv_package"},
+		rejected: []string{"release_tag", "manager", "package", "repository", "asset", "sha256", "binary", "go_package", "cargo_name", "uv_package", "plugin_asset", "plugin_sha256", "entry", "entry_sha256"},
 	},
 	StrategyCargo: {
 		required: []string{"cargo_name"},
-		rejected: []string{"release_tag", "manager", "package", "repository", "asset", "sha256", "go_package", "npm_package", "uv_package"},
+		rejected: []string{"release_tag", "manager", "package", "repository", "asset", "sha256", "go_package", "npm_package", "uv_package", "plugin_asset", "plugin_sha256", "entry", "entry_sha256"},
+	},
+	StrategyShellPlugin: {
+		required: []string{"repository", "release_tag", "plugin_asset", "plugin_sha256", "entry", "entry_sha256"},
+		rejected: []string{"manager", "package", "asset", "sha256", "binary", "go_package", "npm_package", "cargo_name", "uv_package"},
 	},
 	StrategyUV: {
 		required: []string{"uv_package"},
-		rejected: []string{"release_tag", "manager", "package", "repository", "asset", "sha256", "binary", "go_package", "npm_package", "cargo_name"},
+		rejected: []string{"release_tag", "manager", "package", "repository", "asset", "sha256", "binary", "go_package", "npm_package", "cargo_name", "plugin_asset", "plugin_sha256", "entry", "entry_sha256"},
 	},
 }
 
@@ -800,6 +827,38 @@ func (t *Tool) validateProvides() error {
 // version floor is only ever attached to a command that produces one.
 func (t *Tool) validateVerify() error {
 	v := t.Verify
+	if v != nil && v.Plugin != nil {
+		if strings.TrimSpace(v.Command) != "" || v.Version != nil {
+			return fmt.Errorf("verify.plugin is mutually exclusive with verify.command/verify.version: a plugin has no binary to probe")
+		}
+		if len(t.Provides) > 0 {
+			return fmt.Errorf("verify.plugin tool must not declare provides: it installs no binary")
+		}
+		if err := validatePluginEntry("verify.plugin", v.Plugin.Entry, v.Plugin.EntrySHA256); err != nil {
+			return err
+		}
+		tag := ""
+		for _, osName := range sortedKeys(t.Install) {
+			tgt := t.Install[osName]
+			if tag == "" {
+				tag = tgt.ReleaseTag
+			} else if tgt.ReleaseTag != tag {
+				return fmt.Errorf("install.%s release_tag %q differs from %q: one plugin, one pinned version", osName, tgt.ReleaseTag, tag)
+			}
+			if tgt.Strategy != StrategyShellPlugin {
+				return fmt.Errorf("verify.plugin requires strategy %q on every platform; install.%s is %q", StrategyShellPlugin, osName, tgt.Strategy)
+			}
+			if tgt.Entry != v.Plugin.Entry || tgt.EntrySHA256 != v.Plugin.EntrySHA256 {
+				return fmt.Errorf("install.%s entry/entry_sha256 must match verify.plugin: two declarations of the pinned file must not drift", osName)
+			}
+		}
+		return nil
+	}
+	for _, osName := range sortedKeys(t.Install) {
+		if t.Install[osName].Strategy == StrategyShellPlugin {
+			return fmt.Errorf("strategy %q requires verify.plugin: nothing would be checked for %q", StrategyShellPlugin, t.Name)
+		}
+	}
 	if v != nil && v.Version != nil {
 		// A version floor is meaningless without a presence check to
 		// compare it against: a stale tool that is also missing has
@@ -828,18 +887,22 @@ func (t *Tool) validateVerify() error {
 // covers scalars and the arch-keyed maps alike.
 func (t Target) present() map[string]bool {
 	return map[string]bool{
-		"manager":     t.Manager != "",
-		"apt_source":  t.AptSource != nil,
-		"package":     t.Package != "",
-		"repository":  t.Repository != "",
-		"release_tag": t.ReleaseTag != "",
-		"asset":       len(t.Asset) > 0,
-		"sha256":      len(t.SHA256) > 0,
-		"binary":      len(t.Binary) > 0,
-		"go_package":  t.GoPackage != "",
-		"npm_package": t.NPMPackage != "",
-		"cargo_name":  t.CargoName != "",
-		"uv_package":  t.UVPackage != "",
+		"manager":       t.Manager != "",
+		"apt_source":    t.AptSource != nil,
+		"package":       t.Package != "",
+		"repository":    t.Repository != "",
+		"release_tag":   t.ReleaseTag != "",
+		"asset":         len(t.Asset) > 0,
+		"sha256":        len(t.SHA256) > 0,
+		"binary":        len(t.Binary) > 0,
+		"go_package":    t.GoPackage != "",
+		"npm_package":   t.NPMPackage != "",
+		"cargo_name":    t.CargoName != "",
+		"uv_package":    t.UVPackage != "",
+		"plugin_asset":  t.PluginAsset != "",
+		"plugin_sha256": t.PluginSHA256 != "",
+		"entry":         t.Entry != "",
+		"entry_sha256":  t.EntrySHA256 != "",
 	}
 }
 
@@ -864,6 +927,11 @@ func (t Target) validate(osName string) error {
 		}
 	}
 
+	if t.Strategy == StrategyShellPlugin {
+		if err := t.validateShellPlugin(where); err != nil {
+			return err
+		}
+	}
 	if t.Strategy == StrategyPackage {
 		if err := t.validateManager(where); err != nil {
 			return err
@@ -1017,6 +1085,30 @@ func splitPinnedVersion(coord string) (version string, ok bool) {
 		return "", false
 	}
 	return coord[i+1:], true
+}
+
+// validatePluginEntry enforces a bare .zsh filename and a pinned digest.
+func validatePluginEntry(where, entry, sum string) error {
+	if entry == "" || entry != filepath.Base(entry) || strings.ContainsAny(entry, `/\`) || !strings.HasSuffix(entry, ".zsh") {
+		return fmt.Errorf("%s: entry %q must be a bare .zsh filename", where, entry)
+	}
+	if !shaRe.MatchString(sum) {
+		return fmt.Errorf("%s: entry_sha256 %q must be 64 hex characters", where, sum)
+	}
+	return nil
+}
+
+func (t Target) validateShellPlugin(where string) error {
+	if !shaRe.MatchString(t.PluginSHA256) {
+		return fmt.Errorf("%s: plugin_sha256 %q must be 64 hex characters", where, t.PluginSHA256)
+	}
+	if t.PluginAsset != t.ReleaseTag+".tar.gz" {
+		return fmt.Errorf("%s: plugin_asset %q must be the pinned tag tarball %q", where, t.PluginAsset, t.ReleaseTag+".tar.gz")
+	}
+	if parts := strings.Split(t.Repository, "/"); len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return fmt.Errorf("%s: repository %q must be owner/repo", where, t.Repository)
+	}
+	return validatePluginEntry(where, t.Entry, t.EntrySHA256)
 }
 
 func (t Target) validateManager(where string) error {

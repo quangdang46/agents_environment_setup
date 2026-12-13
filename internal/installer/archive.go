@@ -374,3 +374,150 @@ func validateArchiveEntry(name string) error {
 	}
 	return nil
 }
+
+// maxPluginEntries / maxPluginBytes bound a shell-plugin tree. Plugins are
+// small script collections; anything past this is not one.
+const (
+	maxPluginEntries = 4096
+	maxPluginBytes   = 64 << 20
+)
+
+// extractPluginArchive unpacks a gzipped tar tree into destDir, stripping
+// one common top-level directory (the GitHub tag-tarball shape), and
+// returns destDir. Unlike extractArchive it keeps the whole tree: a
+// plugin entry sources siblings (syntax-highlighting loads highlighters/
+// relative to itself), so extracting the entry alone installs a broken
+// plugin wearing a success message.
+//
+// Only directories and regular files are written. Symlink entries are
+// skipped, never written (real plugin tarballs carry e.g. test-fixture
+// symlinks; a link inside the tree could point outside it, and env.sh
+// sources files from this tree on every shell start, so the link must
+// not exist on disk — but its presence alone is not a reason to refuse
+// a checksum-pinned tarball). Hardlinks, devices and traversal names
+// are still refused whole.
+func extractPluginArchive(archivePath, destDir string) error {
+	f, err := os.Open(archivePath)
+	if err != nil {
+		return fmt.Errorf("open archive: %w", err)
+	}
+	defer f.Close()
+	open := func() (io.Reader, error) {
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return nil, fmt.Errorf("rewind archive: %w", err)
+		}
+		gz, err := gzip.NewReader(f)
+		if err != nil {
+			return nil, fmt.Errorf("open gzip: %w", err)
+		}
+		return gz, nil
+	}
+
+	// Pass 1: validate every entry and find the common top-level prefix.
+	first, err := open()
+	if err != nil {
+		return err
+	}
+	prefix := ""
+	hasSlash := false
+	entries := 0
+	tr := tar.NewReader(first)
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return fmt.Errorf("read archive: %w", err)
+		}
+		if err := validateArchiveEntry(hdr.Name); err != nil {
+			return err
+		}
+		switch hdr.Typeflag {
+		case tar.TypeXGlobalHeader, tar.TypeXHeader:
+			// pax headers are metadata (GitHub tag tarballs carry a
+			// pax_global_header); they are never written to disk.
+			continue
+		case tar.TypeSymlink:
+			// Skipped, never written (see above). The name was still
+			// validated for traversal before this switch.
+			continue
+		case tar.TypeReg, tar.TypeDir:
+		default:
+			return fmt.Errorf("%w: %q is not a regular file or directory", ErrUnsafeArchive, hdr.Name)
+		}
+		entries++
+		if entries > maxPluginEntries {
+			return fmt.Errorf("%w: more than %d entries", ErrUnsafeArchive, maxPluginEntries)
+		}
+		if strings.Contains(filepath.ToSlash(hdr.Name), "/") {
+			hasSlash = true
+		}
+		top := strings.Split(filepath.ToSlash(hdr.Name), "/")[0]
+		if prefix == "" {
+			prefix = top
+		} else if prefix != top {
+			prefix = "-"
+		}
+	}
+	if prefix == "-" || !hasSlash {
+		prefix = ""
+	}
+
+	// Pass 2: write regular files under destDir, prefix stripped.
+	stream, err := open()
+	if err != nil {
+		return err
+	}
+	var total int64
+	tr = tar.NewReader(stream)
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return fmt.Errorf("read archive: %w", err)
+		}
+		if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeDir {
+			continue
+		}
+		name := filepath.ToSlash(hdr.Name)
+		if prefix != "" {
+			name = strings.TrimPrefix(name, prefix+"/")
+			if name == prefix {
+				continue
+			}
+		}
+		if name == "" {
+			continue
+		}
+		target := filepath.Join(destDir, filepath.Clean(name))
+		if hdr.Typeflag == tar.TypeDir {
+			if err := os.MkdirAll(target, 0o755); err != nil {
+				return fmt.Errorf("create %s: %w", target, err)
+			}
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			return fmt.Errorf("create %s: %w", filepath.Dir(target), err)
+		}
+		out, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY|os.O_EXCL, 0o644)
+		if err != nil {
+			return fmt.Errorf("create %s: %w", target, err)
+		}
+		n, copyErr := io.Copy(out, io.LimitReader(tr, maxPluginBytes+1))
+		closeErr := out.Close()
+		if copyErr != nil {
+			return fmt.Errorf("extract %s: %w", hdr.Name, copyErr)
+		}
+		if closeErr != nil {
+			return fmt.Errorf("close %s: %w", target, closeErr)
+		}
+		total += n
+		if total > maxPluginBytes {
+			return fmt.Errorf("%w: plugin tree exceeds %d bytes", ErrUnsafeArchive, maxPluginBytes)
+		}
+	}
+	return nil
+}

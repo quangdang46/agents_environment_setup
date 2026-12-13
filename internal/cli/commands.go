@@ -1063,9 +1063,10 @@ func runEnv(ctx context.Context, app *App, f *Flags, extra any, args []string) e
 	envTools := make([]envgen.Tool, 0, len(tools))
 	for _, t := range tools {
 		envTools = append(envTools, envgen.Tool{
-			Name:     t.Name,
-			Strategy: strategyFor(rc, t),
-			Aliases:  t.Aliases,
+			Name:        t.Name,
+			Strategy:    strategyFor(rc, t),
+			Aliases:     t.Aliases,
+			PluginEntry: pluginEntryFor(rc, t),
 		})
 	}
 
@@ -1125,6 +1126,16 @@ func strategiesOf(rc *runContext, tools []*manifest.Tool) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// pluginEntryFor is the shell-plugin entry filename for this host, or ""
+// for every other strategy.
+func pluginEntryFor(rc *runContext, t *manifest.Tool) string {
+	target, ok := rc.Host.Target(t)
+	if !ok || target.Strategy != manifest.StrategyShellPlugin {
+		return ""
+	}
+	return target.Entry
 }
 
 func strategyFor(rc *runContext, t *manifest.Tool) string {
