@@ -16,7 +16,7 @@
 
 **One command takes a machine from nothing to a complete AI coding environment — and exits 0 only when it actually is.**
 
-`aes setup` resolves a typed catalog into a dependency-ordered list of actions, verifies what is already on the box, installs only what is missing, verifies again, and refuses to call the run done until every action's binary is real and runnable. **v0.1.1: 69 tools in the catalog, 69 verified end to end.**
+`aes setup` resolves a typed catalog into a dependency-ordered list of actions, verifies what is already on the box, installs only what is missing, verifies again, and refuses to call the run done until every action's binary is real and runnable. **v0.1.1: 71 tools in the catalog, 69 verified end to end.**
 
 <div align="center">
 
@@ -527,7 +527,7 @@ This is an active, pre-1.0 project. Stated plainly:
   `checksums.txt`, published by the release workflow. `install.sh` downloads a
   checksum-verified binary; `aes setup` then installs and verifies the default
   set end to end.
-- **69 tools in the catalog, 69 `tested: true` and 68 `default: true`.**
+- **71 tools in the catalog, 69 `tested: true` and 68 `default: true`** (the two zsh shell plugins are opt-in until proven).
   `pi` was the last holdout: every published version requires
   `node >= 22.19`, which Ubuntu 24.04's distro Node (18.19.1) cannot run.
   The `node` tool installs NodeSource Node 22 on linux, and on

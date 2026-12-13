@@ -1,0 +1,34 @@
+# AES catalog. Shell plugin: pinned upstream tag tarball, measured
+# 2026-12-13 from the real download (tarball + entry sha256 below).
+# Sourced last in env.sh (upstream requirement). default/tested stay
+# false until Layer 1 + Layer 2 pass on linux/amd64.
+name: zsh-syntax-highlighting
+description: Fish-like syntax highlighting for zsh
+category: shell
+default: false
+tested: false
+tags:
+  - shell
+dependencies:
+  - zsh
+verify:
+  plugin:
+    entry: zsh-syntax-highlighting.zsh
+    entry_sha256: 156ebe9530eb991dcef54d476967e2ff4338d35dabaaff9e5462673a287cc63b
+install:
+  darwin:
+    strategy: shell-plugin
+    repository: zsh-users/zsh-syntax-highlighting
+    release_tag: 0.8.0
+    plugin_asset: 0.8.0.tar.gz
+    plugin_sha256: 5981c19ebaab027e356fe1ee5284f7a021b89d4405cc53dc84b476c3aee9cc32
+    entry: zsh-syntax-highlighting.zsh
+    entry_sha256: 156ebe9530eb991dcef54d476967e2ff4338d35dabaaff9e5462673a287cc63b
+  linux:
+    strategy: shell-plugin
+    repository: zsh-users/zsh-syntax-highlighting
+    release_tag: 0.8.0
+    plugin_asset: 0.8.0.tar.gz
+    plugin_sha256: 5981c19ebaab027e356fe1ee5284f7a021b89d4405cc53dc84b476c3aee9cc32
+    entry: zsh-syntax-highlighting.zsh
+    entry_sha256: 156ebe9530eb991dcef54d476967e2ff4338d35dabaaff9e5462673a287cc63b
