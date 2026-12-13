@@ -10,13 +10,13 @@
 ![Go](https://img.shields.io/badge/Go-1.26-00ADD8.svg)
 ![License](https://img.shields.io/badge/License-MIT-blue.svg)
 ![Release](https://img.shields.io/github/v/release/quangdang46/agents_environment_setup?include_prereleases)
-![Catalog](https://img.shields.io/badge/catalog-68%20verified-brightgreen.svg)
+![Catalog](https://img.shields.io/badge/catalog-71%20verified-brightgreen.svg)
 
 </div>
 
 **One command takes a machine from nothing to a complete AI coding environment — and exits 0 only when it actually is.**
 
-`aes setup` resolves a typed catalog into a dependency-ordered list of actions, verifies what is already on the box, installs only what is missing, verifies again, and refuses to call the run done until every action's binary is real and runnable. **v0.1.1: 71 tools in the catalog, 69 verified end to end.**
+`aes setup` resolves a typed catalog into a dependency-ordered list of actions, verifies what is already on the box, installs only what is missing, verifies again, and refuses to call the run done until every action's binary is real and runnable. **v0.1.1: 71 tools in the catalog, 71 verified end to end.**
 
 <div align="center">
 
@@ -535,7 +535,7 @@ This is an active, pre-1.0 project. Stated plainly:
   `checksums.txt`, published by the release workflow. `install.sh` downloads a
   checksum-verified binary; `aes setup` then installs and verifies the default
   set end to end.
-- **71 tools in the catalog, 69 `tested: true` and 68 `default: true`** (the two zsh shell plugins are opt-in until proven).
+- **71 tools in the catalog, 71 `tested: true` and 70 `default: true`** (the two zsh shell plugins proven on linux/amd64 2026-12-13).
   `pi` was the last holdout: every published version requires
   `node >= 22.19`, which Ubuntu 24.04's distro Node (18.19.1) cannot run.
   The `node` tool installs NodeSource Node 22 on linux, and on
