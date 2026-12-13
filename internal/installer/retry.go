@@ -56,6 +56,15 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 type retrier struct {
 	delays []time.Duration
 	sleep  func(ctx context.Context, d time.Duration) error
+	// attemptTimeout bounds ONE attempt (connect through body copy),
+	// 0 = unbounded. It exists for small fetches on a client with no
+	// timeout of its own: http.DefaultClient never times out, so a
+	// stalled keyring fetch (measured on the tailscale keyring during
+	// the v0.3.0 public-path acceptance) hung the run instead of
+	// failing into the retry schedule. A per-attempt deadline turns
+	// that stall into a retryable failure; the parent context still
+	// bounds the whole download and its cancellation stays fatal.
+	attemptTimeout time.Duration
 }
 
 func newRetrier() retrier {
@@ -104,13 +113,27 @@ func (r retrier) download(ctx context.Context, client *http.Client, url string, 
 			}
 		}
 
-		status, err := attemptDownload(ctx, client, url, dst)
+		attemptCtx := ctx
+		cancel := context.CancelFunc(func() {})
+		if r.attemptTimeout > 0 {
+			attemptCtx, cancel = context.WithTimeout(ctx, r.attemptTimeout)
+		}
+		status, err := attemptDownload(attemptCtx, client, url, dst)
+		stalled := attemptCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil
+		cancel()
 		if err == nil {
 			return nil
 		}
 		lastErr = err
 
 		retryable, after := r.classify(err, status)
+		if stalled {
+			// The attempt's own deadline fired while the run's context
+			// is still alive: a stall, not a cancellation. classify
+			// reads DeadlineExceeded as fatal because it cannot tell
+			// the two apart; here we can.
+			retryable, after = true, r.defaultDelay()
+		}
 		if !retryable || i == len(r.delays)-1 {
 			break
 		}
