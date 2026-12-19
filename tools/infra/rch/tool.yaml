@@ -48,17 +48,17 @@ verify:
 install:
   darwin:
     strategy: github-release
-    release_tag: v2.1.44
+    release_tag: v2.1.45
     repository: Dicklesworthstone/remote_compilation_helper
     asset:
-      arm64: rch-v2.1.44-aarch64-apple-darwin.tar.gz
+      arm64: rch-v2.1.45-aarch64-apple-darwin.tar.gz
     sha256:
-      arm64: 61b77e8325d89f2323468184a6792254025fa03e1cd6aeb6315d004b74626043
+      arm64: 70ed5f194f56cc47c87572c7ba89fd38c7e5e96be74dcfa030922cdad5d62759
   linux:
     strategy: github-release
-    release_tag: v2.1.44
+    release_tag: v2.1.45
     repository: Dicklesworthstone/remote_compilation_helper
     asset:
-      amd64: rch-v2.1.44-x86_64-unknown-linux-gnu.tar.gz
+      amd64: rch-v2.1.45-x86_64-unknown-linux-gnu.tar.gz
     sha256:
-      amd64: fa9846660a6a1ee552652378280c5317798819f5a68de6f5753ff5c551f5f102
+      amd64: e46d8a6e776ba5505bb7890c1c0ec93ba99856aaca11a30c55a06b0c72b61d31
