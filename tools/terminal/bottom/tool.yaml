@@ -28,7 +28,7 @@ verify:
 install:
   darwin:
     strategy: github-release
-    release_tag: 0.15.0
+    release_tag: 0.16.1
     repository: ClementTsang/bottom
     binary:
       amd64: btm
@@ -37,18 +37,18 @@ install:
       amd64: bottom_x86_64-apple-darwin.tar.gz
       arm64: bottom_aarch64-apple-darwin.tar.gz
     sha256:
-      amd64: 6a7f5e32fc2c272256ad5c77aa8aaede02e1e86cf3ba4715acb894d3d6d5b361
-      arm64: 6d83c9eba811dd139392fa5b04baa75225c6aa120dad36a070e636660db023fd
+      amd64: ba0f9b0b8322ea5fe0163c5007a1b267a42ad5d0b7f272513c4069a174ed5a2b
+      arm64: 9bd941113c315444957d1b672214841ec5b28f7ce1929f7d515e33f051ae3580
   linux:
     strategy: github-release
-    release_tag: 0.15.0
+    release_tag: 0.16.1
     repository: ClementTsang/bottom
     binary:
       amd64: btm
       arm64: btm
     asset:
-      amd64: bottom_x86_64-unknown-linux-gnu-2-17.tar.gz
+      amd64: bottom_x86_64-unknown-linux-gnu.tar.gz
       arm64: bottom_aarch64-unknown-linux-gnu.tar.gz
     sha256:
-      amd64: 8f13d0edf167d1772cd1252c1f5d87c8c7203e48f29af60a84d21c9d7243a796
-      arm64: 93221c07d549750e5cfac2a76f70e5d792c744958ecc466bbeb9d3bef34288b6
+      amd64: 7e0b3307950d458a97dd0a764a1c9a9427d61eb43d8e314e092059149f325b16
+      arm64: 0db49818f061daaf60883c22a3af9005d1a7cf7297130f0c6c3d326d1c274f7b
