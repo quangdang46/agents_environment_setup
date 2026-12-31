@@ -17,21 +17,21 @@ verify:
 install:
   darwin:
     strategy: github-release
-    release_tag: v18.29.0
+    release_tag: v18.30.1
     repository: atuinsh/atuin
     asset:
       amd64: atuin-x86_64-apple-darwin.tar.gz
       arm64: atuin-aarch64-apple-darwin.tar.gz
     sha256:
-      amd64: 2cfc8cc3da88a0995785c5dbc123ace9b6f71163f061cd3c59f0e49409c8da24
-      arm64: 229223e86a7fa265c168e644a17452a63c56aaad5bed6682ed47e43aaa595ffd
+      amd64: 0cd0e8d1723c36d359fba3580867cc215f387a5f7bd9bb34ef91231d7d4b808c
+      arm64: b551aa79827cde6935feebc3b55d57a9b71dabd472f128685d8065899f7a5088
   linux:
     strategy: github-release
-    release_tag: v18.29.0
+    release_tag: v18.30.1
     repository: atuinsh/atuin
     asset:
       amd64: atuin-x86_64-unknown-linux-gnu.tar.gz
       arm64: atuin-aarch64-unknown-linux-gnu.tar.gz
     sha256:
-      amd64: 5cfb3fdd75cbc5ca17c3d709381d67fc2dcc83f34234c957264dad0a15d3cca6
-      arm64: f173d4ee3200c43970c4e960815d6ecc408c3e2b6627a5605ae70f39073f7b35
+      amd64: b6b56072e619bac890e3b133d971e9bd0093f6ad393251ffe0d403bc12d01b94
+      arm64: c25e2dda8f94cfa69a1d062402dc749c352d9b0c66937299343eb869c762aa28

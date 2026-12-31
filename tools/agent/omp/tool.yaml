@@ -23,20 +23,20 @@ install:
   darwin:
     strategy: github-release
     repository: can1357/oh-my-pi
-    release_tag: v19.8.14
+    release_tag: v19.9.1
     asset:
       amd64: omp-darwin-x64
       arm64: omp-darwin-arm64
     sha256:
-      amd64: 0c148e2de214f04cf3396e202ef3ba41c83b348796ce976ac96d07899d71c385
-      arm64: 47c2af460568b8cab892eae098e7580044b381178ff5e7bf6176e1ae2679dc8d
+      amd64: bf664885052c0990e4ef745e8f2a754915c9f39a47ed46c7bff77cbc8f2b50b3
+      arm64: a4653c878286426d75613f17f7892c5012c99b59ff10eed4fb3712443b6a0a7f
   linux:
     strategy: github-release
     repository: can1357/oh-my-pi
-    release_tag: v19.8.14
+    release_tag: v19.9.1
     asset:
       amd64: omp-linux-x64
       arm64: omp-linux-arm64
     sha256:
-      amd64: 91383cac9bee60ff5c4c8434a4121766828c4b1e2639c5ef4e0a85637c6a725a
-      arm64: 443d295404a20375635343310c8d74aa1edb95f807e10b70ff26416da48a2432
+      amd64: 5a6c34dd6c44b823592db6e1d01814e6faa1350ca3789dbe800abf4ff6ea6e46
+      arm64: 6ad67c90cc729bf432d5d9242c2d217c026f56b1929c85dedddc5e66221ebb86
