@@ -22,27 +22,27 @@ verify:
 install:
   darwin:
     strategy: github-release
-    release_tag: v1.13.13
+    release_tag: v1.13.14
     repository: opentofu/opentofu
     binary:
       amd64: tofu
       arm64: tofu
     asset:
-      amd64: tofu_1.13.13_darwin_amd64.tar.gz
-      arm64: tofu_1.13.13_darwin_arm64.tar.gz
+      amd64: tofu_1.13.14_darwin_amd64.tar.gz
+      arm64: tofu_1.13.14_darwin_arm64.tar.gz
     sha256:
-      amd64: a6af28fad7da89039391e2b5f9b1fc98ea022c974f839f00b12caee41a102530
-      arm64: adc367bc4250e6654d937750c45c9d07eab312ada42dabbb9c5d52faaa0e1268
+      amd64: 67c6dd9c31f2856225837f2d2bfebf282fb9d58c89a03afcc5fc3f834b11ac5b
+      arm64: 69c4cf501e9baf654238978d96f5fef4d08c9be5e012d22a7c259f3928114047
   linux:
     strategy: github-release
-    release_tag: v1.13.13
+    release_tag: v1.13.14
     repository: opentofu/opentofu
     binary:
       amd64: tofu
       arm64: tofu
     asset:
-      amd64: tofu_1.13.13_linux_amd64.tar.gz
-      arm64: tofu_1.13.13_linux_arm64.tar.gz
+      amd64: tofu_1.13.14_linux_amd64.tar.gz
+      arm64: tofu_1.13.14_linux_arm64.tar.gz
     sha256:
-      amd64: a3abfbe70027d0fe860b3c47d8fb4cdc7c306a74cc7ffaf1761cd7a99234088f
-      arm64: 379df860e3b0961bb78d25762a6ef2b670a461cf40df4da9684221b4d9625a8e
+      amd64: 6edc1135bf241ebed97821e0e818fdc0ce4e374e1650af6591002811b3a8b09c
+      arm64: e266cf6a58b8e03c4ea49c1a8e56b764864f95ce2235cfbd56bf67478bf112fa

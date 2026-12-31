@@ -24,11 +24,11 @@ install:
     package: git-delta
   linux:
     strategy: github-release
-    release_tag: 0.25.0
+    release_tag: 0.26.3
     repository: dandavison/delta
     asset:
-      amd64: delta-0.25.0-x86_64-unknown-linux-gnu.tar.gz
-      arm64: delta-0.25.0-aarch64-unknown-linux-gnu.tar.gz
+      amd64: delta-0.26.3-x86_64-unknown-linux-gnu.tar.gz
+      arm64: delta-0.26.3-aarch64-unknown-linux-gnu.tar.gz
     sha256:
-      amd64: a2d476b8091d655b8d4b5097935a01849938d16864548ac2cfd4191ebe240752
-      arm64: 116f1fc17f8eb68a41c2fb80222b6a5ff6c864403b224b7da71eb98264df6db8
+      amd64: ed6731aac082ff1007f884aba210a71a846bd2b94e31ddba6d2f7ead9008b916
+      arm64: 55cb094e98d559d1449475dd9309d92e5f24abc1762dcf6e7cc8ea718ec96da1

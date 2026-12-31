@@ -27,21 +27,21 @@ verify:
 install:
   darwin:
     strategy: github-release
-    release_tag: v0.76.0
+    release_tag: v0.77.0
     repository: junegunn/fzf
     asset:
-      amd64: fzf-0.76.0-darwin_amd64.tar.gz
-      arm64: fzf-0.76.0-darwin_arm64.tar.gz
+      amd64: fzf-0.77.0-darwin_amd64.tar.gz
+      arm64: fzf-0.77.0-darwin_arm64.tar.gz
     sha256:
-      amd64: bd9bda839b8c317845f3e1175cf061ec5c2ddf20a29211b3785a866538814bba
-      arm64: f081dc20c9f255b9ad1d4258f4b0cbb62a394783047202c0782f9c1497de1b0a
+      amd64: 92b032c369b1170cb11bb6794b22587c5b5f9526b199d61c03f64738cf393a46
+      arm64: f43e590fdba241a84b4414fce7d81dba0dce74fd03a4e58ce27f9598940d9483
   linux:
     strategy: github-release
-    release_tag: v0.76.0
+    release_tag: v0.77.0
     repository: junegunn/fzf
     asset:
-      amd64: fzf-0.76.0-linux_amd64.tar.gz
-      arm64: fzf-0.76.0-linux_arm64.tar.gz
+      amd64: fzf-0.77.0-linux_amd64.tar.gz
+      arm64: fzf-0.77.0-linux_arm64.tar.gz
     sha256:
-      amd64: 7eb7b8db41cd3d996979cc816e79221613aa841ab895943b4156fca44177d4a5
-      arm64: 1c392676742a34bbadbfd8d8b5223836016a6da9afdc35e6785e32d57d5e85b4
+      amd64: 20d43040c0e5f188a0c7b24590dd77b7a8ad511dadd37407312ecbdeb7a28831
+      arm64: 9411e9793b2f01e355b01ff20e9ebf31eed485b8ff85c9fd9ce0e8ef22f52c3e

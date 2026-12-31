@@ -52,27 +52,27 @@ verify:
 install:
   darwin:
     strategy: github-release
-    release_tag: v0.25.8
+    release_tag: v0.25.9
     repository: quangdang46/beads_graph
     binary:
       amd64: bvr
       arm64: bvr
     asset:
-      amd64: bvr-v0.25.8-macos-x86_64.tar.gz
-      arm64: bvr-v0.25.8-macos-aarch64.tar.gz
+      amd64: bvr-v0.25.9-macos-x86_64.tar.gz
+      arm64: bvr-v0.25.9-macos-aarch64.tar.gz
     sha256:
-      amd64: 50163e21450496fec53f86d2db4897acdad16cd965c5c46f7904466c177d959e
-      arm64: 927b842eed41099e24ddc018a4383818482b101da54d8dc7baeec28b42db80bb
+      amd64: 925a8db8f77ed113cb369e83e66dcc3fff04094b36ccfb281e93980871a99076
+      arm64: 3757c2ff2c220b3a2c9f5487416952288ed6a80b869782a02a51a890484ecdfc
   linux:
     strategy: github-release
-    release_tag: v0.25.8
+    release_tag: v0.25.9
     repository: quangdang46/beads_graph
     binary:
       amd64: bvr
       arm64: bvr
     asset:
-      amd64: bvr-v0.25.8-linux-x86_64.tar.gz
-      arm64: bvr-v0.25.8-linux-aarch64.tar.gz
+      amd64: bvr-v0.25.9-linux-x86_64.tar.gz
+      arm64: bvr-v0.25.9-linux-aarch64.tar.gz
     sha256:
-      amd64: 5265652f15bbd4968e3d1a6e212e36283ae4af3d781f4b5bbad36c56b4650533
-      arm64: 6348de28ffab5f0458543fe2ed04bff20c86e236eca3dfb0571987f261a1a6e0
+      amd64: 21088345b12337668ff07f276bb81f2c64d4e5f1ca330970085d993062f9f3bd
+      arm64: 27d54eaf30d1d4cb6e2e43b6e0a4654bf8ad841d9b7f7097a9d7a4c2412d27dd
