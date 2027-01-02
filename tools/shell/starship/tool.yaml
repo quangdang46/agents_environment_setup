@@ -20,21 +20,21 @@ verify:
 install:
   darwin:
     strategy: github-release
-    release_tag: v1.28.1
+    release_tag: v1.28.2
     repository: starship/starship
     asset:
       amd64: starship-x86_64-apple-darwin.tar.gz
       arm64: starship-aarch64-apple-darwin.tar.gz
     sha256:
-      amd64: d889ede64e6adfc030c3c096ba876f36ac2f9ccbf65e77a97541720ebb300f7e
-      arm64: 96fa6d873e164a4a426bdf4189858c6b8ccf7d29375ca2f5b2e6f8082509c8e5
+      amd64: 00723cdcff66d3c1ac6328848b7a1b56c2a6efbfc4adae9878a1425c9dac6709
+      arm64: 418f2034a2e2ffd9d0c32f43ac22ea30f7259ca3b45e50fa6f56f7eacea4fb2a
   linux:
     strategy: github-release
-    release_tag: v1.28.1
+    release_tag: v1.28.2
     repository: starship/starship
     asset:
       amd64: starship-x86_64-unknown-linux-gnu.tar.gz
       arm64: starship-aarch64-unknown-linux-musl.tar.gz
     sha256:
-      amd64: 8bff47a7f67f38cd540eb2de91e7a9664b23653de6721484e248e86aa948a0b0
-      arm64: d75976c3c9dc52da148657e7615ac04f7aa93ae0c87e5c67cd938e252812bdb4
+      amd64: 9323d53b0a889e7966ada4312baa350f1852b33fd0f7342f2b2aa0b268bacf4e
+      arm64: eae0760af02b201faf07e08c08af1685b7ec6f95442fba320963d467d4454440
